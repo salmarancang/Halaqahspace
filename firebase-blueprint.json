@@ -1,0 +1,324 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator account registry.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 120 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Participant or Admin user profile, XP, streak, and avatar customization.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9_.-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "mentee"] },
+        "isActive": { "type": "boolean" },
+        "recoveryEmail": { "type": "string", "maxLength": 120 },
+        "xp": { "type": "number" },
+        "level": { "type": "number" },
+        "currentStreak": { "type": "number" },
+        "bestStreak": { "type": "number" },
+        "lastMutabaahDate": { "type": "string", "maxLength": 20 },
+        "badges": { "type": "array" },
+        "avatar": { "type": "object" },
+        "unlockedFrames": { "type": "array" },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "fullName", "role", "isActive", "xp", "level", "currentStreak", "bestStreak", "lastMutabaahDate", "badges", "avatar", "unlockedFrames", "lastActiveAt", "createdAt", "updatedAt"]
+    },
+    "MeetingSettings": {
+      "title": "MeetingSettings",
+      "description": "Global meeting mode, GPS target coordinates, radius, and attendance policy set by Admin.",
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["offline", "online", "holiday"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "targetLat": { "type": "number" },
+        "targetLng": { "type": "number" },
+        "radiusMeters": { "type": "number" },
+        "minAttendancePct": { "type": "number" },
+        "totalScheduledSessions": { "type": "number" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["mode", "title", "targetLat", "targetLng", "radiusMeters", "minAttendancePct", "totalScheduledSessions", "updatedBy", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Participant check-in record with GPS coordinates and live camera selfie.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sessionDate": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "mode": { "type": "string", "enum": ["offline", "online", "admin_manual"] },
+        "status": { "type": "string", "enum": ["hadir", "online", "izin", "sakit", "alpha"] },
+        "distanceMeters": { "type": "number" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "photoDataUrl": { "type": "string", "maxLength": 180000 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "userName", "sessionDate", "mode", "status", "distanceMeters", "latitude", "longitude", "photoDataUrl", "notes", "createdAt"]
+    },
+    "MutabaahEntry": {
+      "title": "MutabaahEntry",
+      "description": "Daily worship tracker for 5 prayers, sunnah fasting, istighfar counter, and tilawah.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 150, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "prayers": { "type": "object" },
+        "sunnahFasting": { "type": "boolean" },
+        "istighfarCount": { "type": "number" },
+        "tilawahPages": { "type": "number" },
+        "isHaid": { "type": "boolean" },
+        "haidStartAt": { "type": "string", "maxLength": 40 },
+        "haidStatus": { "type": "string", "enum": ["none", "active", "suci"] },
+        "haidSuciAt": { "type": "string", "maxLength": 40 },
+        "tilawahDetail": { "type": "string", "maxLength": 200 },
+        "tilawahSource": { "type": "string", "enum": ["manual", "mushaf"] },
+        "xpEarned": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "date", "prayers", "sunnahFasting", "istighfarCount", "tilawahPages", "isHaid", "haidStartAt", "tilawahDetail", "tilawahSource", "xpEarned", "createdAt", "updatedAt"]
+    },
+    "TaskSubmission": {
+      "title": "TaskSubmission",
+      "description": "Participant task submission with file attachment (up to 25 MB via chunks), external link, and Admin evaluation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "taskLink": { "type": "string", "maxLength": 500 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "fileType": { "type": "string", "maxLength": 120 },
+        "fileSize": { "type": "number" },
+        "fileDataUrl": { "type": "string", "maxLength": 800000 },
+        "chunkCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["submitted", "reviewed", "revision"] },
+        "score": { "type": "number" },
+        "adminFeedback": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "userName", "title", "description", "fileName", "fileType", "fileSize", "fileDataUrl", "status", "score", "adminFeedback", "createdAt", "updatedAt"]
+    },
+    "SubmissionChunk": {
+      "title": "SubmissionChunk",
+      "description": "Base64 chunk for task attachments larger than ~450 KB up to 25 MB.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "index": { "type": "number" },
+        "data": { "type": "string", "minLength": 1, "maxLength": 550000 }
+      },
+      "required": ["id", "uid", "index", "data"]
+    },
+    "GameProposal": {
+      "title": "GameProposal",
+      "description": "Participant-submitted game JSON proposal awaiting Admin review or preview.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 600 },
+        "xpReward": { "type": "number" },
+        "stages": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "userName", "title", "topic", "description", "xpReward", "stages", "status", "adminNote", "createdAt", "updatedAt"]
+    },
+    "CustomGame": {
+      "title": "CustomGame",
+      "description": "Interactive quest/quiz game published by Admin via JSON studio.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 600 },
+        "xpReward": { "type": "number" },
+        "isPublished": { "type": "boolean" },
+        "stages": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "topic", "description", "xpReward", "isPublished", "stages", "createdBy", "createdAt"]
+    },
+    "GameScore": {
+      "title": "GameScore",
+      "description": "Participant game completion score and rule-based feedback tier.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "gameId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "score": { "type": "number" },
+        "xpEarned": { "type": "number" },
+        "feedbackTier": { "type": "string", "enum": ["low", "medium", "high"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "userName", "gameId", "gameTitle", "score", "xpEarned", "feedbackTier", "createdAt"]
+    },
+    "KhatamanRoom": {
+      "title": "KhatamanRoom",
+      "description": "Shared Quran Khataman room lobby with proportional 30-Juz slot distribution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomCode": { "type": "string", "minLength": 4, "maxLength": 12, "pattern": "^[A-Z0-9]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "targetDays": { "type": "number" },
+        "memberCapacity": { "type": "number" },
+        "juzPerMember": { "type": "number" },
+        "isLocked": { "type": "boolean" },
+        "isPublished": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["open", "full_in_progress", "completed"] },
+        "meetingLink": { "type": "string", "maxLength": 500 },
+        "creatorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "completedCount": { "type": "number" },
+        "claimedCount": { "type": "number" },
+        "lastReminderAt": { "type": "string", "format": "date-time" },
+        "lastReminderBy": { "type": "string", "maxLength": 100 },
+        "lastReminderMessage": { "type": "string", "maxLength": 300 },
+        "remindedJuzList": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "roomCode", "name", "targetDays", "memberCapacity", "juzPerMember", "isLocked", "isPublished", "creatorUid", "creatorName", "completedCount", "claimedCount", "createdAt", "updatedAt"]
+    },
+    "KhatamanNotification": {
+      "title": "KhatamanNotification",
+      "description": "Targeted reminder notification for a member with incomplete Khataman juz slots.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "roomId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomCode": { "type": "string", "minLength": 4, "maxLength": 12, "pattern": "^[A-Z0-9]+$" },
+        "roomName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "juzNumbers": { "type": "array" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUid", "senderUid", "senderName", "roomId", "roomCode", "roomName", "juzNumbers", "message", "isRead", "createdAt"]
+    },
+    "KhatamanSlot": {
+      "title": "KhatamanSlot",
+      "description": "Individual Juz slot (1..30) inside a Khataman room.",
+      "type": "object",
+      "properties": {
+        "juzNumber": { "type": "number" },
+        "assignedUid": { "type": "string", "maxLength": 128 },
+        "assignedName": { "type": "string", "maxLength": 100 },
+        "isCompleted": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["juzNumber", "assignedUid", "assignedName", "isCompleted", "updatedAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Login and activity audit log for Admin monitoring.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "event": { "type": "string", "enum": ["login", "app_open", "check_in", "mutabaah", "game", "task"] },
+        "detail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "userName", "event", "detail", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted Admin accounts registry."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles isolated per UID; readable by owner and Admin."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/MeetingSettings" },
+      "description": "Global meeting configuration managed by Admin."
+    },
+    "/attendance/{recordId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Personal attendance and live selfie records isolated per UID."
+    },
+    "/mutabaah/{entryId}": {
+      "schema": { "$ref": "#/entities/MutabaahEntry" },
+      "description": "Daily worship mutabaah logs isolated per UID."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/TaskSubmission" },
+      "description": "Participant task submissions isolated per UID and gradable only by Admin."
+    },
+    "/submissions/{submissionId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/SubmissionChunk" },
+      "description": "Base64 file chunks for task submissions up to 25 MB."
+    },
+    "/games/{gameId}": {
+      "schema": { "$ref": "#/entities/CustomGame" },
+      "description": "Admin-published educational quest and quiz games."
+    },
+    "/gameProposals/{proposalId}": {
+      "schema": { "$ref": "#/entities/GameProposal" },
+      "description": "Participant game proposals submitted from the Game Prompt Room."
+    },
+    "/gameScores/{scoreId}": {
+      "schema": { "$ref": "#/entities/GameScore" },
+      "description": "Game score history isolated per UID."
+    },
+    "/khatamanRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/KhatamanRoom" },
+      "description": "Shared Khataman lobbies accessible to authenticated group members."
+    },
+    "/khatamanRooms/{roomId}/juzSlots/{slotId}": {
+      "schema": { "$ref": "#/entities/KhatamanSlot" },
+      "description": "Juz 1-30 progress slots within a Khataman room."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/KhatamanNotification" },
+      "description": "Khataman Juz reminder notifications scoped strictly per recipient UID."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "User login and session activity logs for Admin monitoring."
+    }
+  }
+}

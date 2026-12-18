@@ -1,0 +1,6 @@
+{
+  "name": "HalaqahSpace",
+  "description": "Aplikasi manajemen kelompok mentoring dan kajian Islami modern dengan presensi cerdas GPS & selfie, mutabaah harian, Al-Qur'an & lobi khataman bersama, gamifikasi avatar, serta kontrol admin ketat.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
