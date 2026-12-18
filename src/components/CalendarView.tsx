@@ -256,6 +256,7 @@ export const CalendarView: React.FC<{
               const isToday = cell.dateStr === todayStr;
               const isSelected = cell.dateStr === selectedDateStr;
               const isHaid = Boolean(cell.entry?.isHaid);
+              const isRamadanCell = cell.hijri.monthNumber === 9;
               const hasMutabaah = Boolean(cell.entry);
 
               return (
@@ -299,17 +300,22 @@ export const CalendarView: React.FC<{
                         Haid
                       </div>
                     )}
+                    {isRamadanCell && (
+                      <div className="truncate rounded bg-[#FCE7F3] px-1 py-0.5 text-[9px] sm:text-[10px] font-semibold text-[#9D174D]">
+                        Ramadhan
+                      </div>
+                    )}
                     {cell.isYaumulBidh && (
                       <div className="truncate rounded bg-amber-100 px-1 py-0.5 text-[9px] sm:text-[10px] font-semibold text-amber-900">
                         Bidh
                       </div>
                     )}
-                    {cell.isSeninKamis && (
+                    {!isRamadanCell && cell.isSeninKamis && (
                       <div className="truncate rounded bg-emerald-100 px-1 py-0.5 text-[9px] sm:text-[10px] font-semibold text-emerald-800">
                         {cell.dayOfWeek === 1 ? 'Senin' : 'Kamis'}
                       </div>
                     )}
-                    {!isHaid && !cell.isYaumulBidh && !cell.isSeninKamis && hasMutabaah && (
+                    {!isHaid && !isRamadanCell && !cell.isYaumulBidh && !cell.isSeninKamis && hasMutabaah && (
                       <div className="truncate text-[9px] sm:text-[10px] font-medium text-[#BE185D]">
                         Tercatat
                       </div>
@@ -427,9 +433,17 @@ export const CalendarView: React.FC<{
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#6B7280]">Puasa Sunnah</span>
+                  <span className="text-[#6B7280]">Status Puasa</span>
                   <span className="font-bold text-[#1F2937]">
-                    {selectedEntry.sunnahFasting ? 'Ya' : 'Tidak'}
+                    {selectedEntry.ramadanFastingStatus === 'puasa'
+                      ? 'Puasa Wajib (Ramadhan)'
+                      : selectedEntry.ramadanFastingStatus === 'uzur_haid'
+                        ? 'Uzur Syar’i (Haid)'
+                        : selectedEntry.fastingType === 'qadha'
+                          ? 'Puasa Ganti (Qadha)'
+                          : selectedEntry.fastingType === 'sunnah' || selectedEntry.sunnahFasting
+                            ? 'Puasa Sunnah'
+                            : 'Tidak'}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -441,7 +455,16 @@ export const CalendarView: React.FC<{
                 <div className="flex justify-between">
                   <span className="text-[#6B7280]">Tilawah</span>
                   <span className="font-bold text-[#1F2937] tabular-nums">
-                    {selectedEntry.tilawahPages} halaman
+                    {[
+                      typeof selectedEntry.tilawahAyat === 'number' && selectedEntry.tilawahAyat > 0
+                        ? `${selectedEntry.tilawahAyat} ayat`
+                        : null,
+                      selectedEntry.tilawahPages >= 1
+                        ? `${selectedEntry.tilawahPages} halaman`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' • ') || 'Belum ada'}
                   </span>
                 </div>
                 {selectedEntry.tilawahDetail && (

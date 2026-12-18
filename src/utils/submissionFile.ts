@@ -2,6 +2,8 @@ import {
   collection,
   doc,
   getDocs,
+  query,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -105,7 +107,12 @@ export async function downloadTaskAttachment(submission: TaskSubmission): Promis
   let fullDataUrl = submission.fileDataUrl || '';
 
   if (!fullDataUrl && (submission.chunkCount || 0) > 0) {
-    const snap = await getDocs(collection(db, 'submissions', submission.id, 'chunks'));
+    const snap = await getDocs(
+      query(
+        collection(db, 'submissions', submission.id, 'chunks'),
+        where('uid', '==', submission.uid)
+      )
+    );
     const chunks = snap.docs
       .map((d) => d.data() as SubmissionChunk)
       .sort((a, b) => a.index - b.index);

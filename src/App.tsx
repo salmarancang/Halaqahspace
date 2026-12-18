@@ -37,7 +37,9 @@ import { QuranKhatamanView } from './components/QuranKhatamanView';
 import { TasksAndProfileView } from './components/TasksAndProfileView';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
+  ATTENDANCE_CLAIM_WINDOW_MS,
   AttendanceRecord,
+  AttendanceSession,
   GameScore,
   getTodayDateString,
   isSuperAdminEmail,
@@ -104,6 +106,7 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [meeting, setMeeting] = useState<MeetingSettings>(DEFAULT_MEETING);
+  const [attendanceSessions, setAttendanceSessions] = useState<AttendanceSession[]>([]);
   const [myAttendance, setMyAttendance] = useState<AttendanceRecord[]>([]);
   const [myMutabaah, setMyMutabaah] = useState<MutabaahEntry[]>([]);
   const [mySubmissions, setMySubmissions] = useState<TaskSubmission[]>([]);
@@ -357,6 +360,17 @@ export default function App() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'gameScores')
     );
 
+    const unsubAttSessions = onSnapshot(
+      collection(db, 'attendanceSessions'),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ ...d.data(), id: d.id } as AttendanceSession))
+          .sort((a, b) => b.sessionDate.localeCompare(a.sessionDate));
+        setAttendanceSessions(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'attendanceSessions')
+    );
+
     const unsubNotifs = onSnapshot(
       query(collection(db, 'notifications'), where('recipientUid', '==', profile.uid)),
       (snap) => {
@@ -372,12 +386,67 @@ export default function App() {
     return () => {
       unsubMeeting();
       unsubAtt();
+      unsubAttSessions();
       unsubMut();
       unsubSub();
       unsubScores();
       unsubNotifs();
     };
   }, [profile]);
+
+  // Auto-mark Alpha for participants when >24 hours have passed since Admin waktuMulaiPresensi
+  useEffect(() => {
+    if (!profile || profile.role === 'admin' || attendanceSessions.length === 0) return;
+
+    const nowMs = Date.now();
+    const profileCreatedMs =
+      profile.createdAt && typeof profile.createdAt.toMillis === 'function'
+        ? profile.createdAt.toMillis()
+        : 0;
+
+    attendanceSessions.forEach((sess) => {
+      if (sess.mode === 'holiday' || !sess.waktuMulaiPresensi) return;
+      const startMs =
+        typeof sess.waktuMulaiPresensi.toMillis === 'function'
+          ? sess.waktuMulaiPresensi.toMillis()
+          : 0;
+      if (!startMs) return;
+
+      const deadline24hMs = startMs + ATTENDANCE_CLAIM_WINDOW_MS;
+      if (nowMs <= deadline24hMs) return;
+      if (profileCreatedMs > deadline24hMs) return;
+
+      const existingRec = myAttendance.find((r) => r.sessionDate === sess.sessionDate);
+      if (!existingRec) {
+        const alphaId = `att_alpha_${profile.uid}_${sess.sessionDate}`
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 128);
+        void setDoc(doc(db, 'attendance', alphaId), {
+          id: alphaId,
+          uid: profile.uid,
+          userName: profile.fullName,
+          sessionDate: sess.sessionDate,
+          mode: sess.mode === 'online' ? 'online' : 'offline',
+          status: 'alpha',
+          distanceMeters: 0,
+          latitude: 0,
+          longitude: 0,
+          photoDataUrl: '',
+          notes:
+            'Otomatis tercatat Alpha (melewati batas 24 jam tanpa kehadiran atau klaim yang disetujui).',
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      } else if (
+        (existingRec.status === 'izin' || existingRec.status === 'sakit') &&
+        existingRec.approvalStatus === 'rejected'
+      ) {
+        void updateDoc(doc(db, 'attendance', existingRec.id), {
+          status: 'alpha',
+          notes: `${existingRec.notes ? `${existingRec.notes} · ` : ''}Otomatis Alpha (klaim ditolak & melewati 24 jam)`,
+        }).catch(() => {});
+      }
+    });
+  }, [profile, attendanceSessions, myAttendance]);
 
   const handleMarkNotificationRead = async (notifId: string) => {
     try {
@@ -585,6 +654,7 @@ export default function App() {
             profile={profile}
             meeting={meeting}
             attendanceList={myAttendance}
+            attendanceSessions={attendanceSessions}
           />
         )}
 
@@ -627,7 +697,11 @@ export default function App() {
         )}
 
         {section === 'admin' && profile.role === 'admin' && (
-          <AdminDashboardView adminProfile={profile} meeting={meeting} />
+          <AdminDashboardView
+            adminProfile={profile}
+            meeting={meeting}
+            attendanceSessions={attendanceSessions}
+          />
         )}
       </main>
 

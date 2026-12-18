@@ -14,15 +14,18 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  Calendar,
   Download,
   ExternalLink,
   FileText,
   KeyRound,
   Link2,
   Paperclip,
+  Plus,
   Send,
   Sparkles,
   UserCog,
+  X,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -48,11 +51,12 @@ export const TasksAndProfileView: React.FC<{
 }> = ({ profile, submissions }) => {
   const [subTab, setSubTab] = useState<'tasks' | 'avatar' | 'security'>('tasks');
 
-  // Task Form State
+  // Task Form State (supports multiple files/links at once or staged sequentially)
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [taskLink, setTaskLink] = useState('');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [taskLinks, setTaskLinks] = useState<string[]>(['']);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -65,101 +69,191 @@ export const TasksAndProfileView: React.FC<{
   const [pwLoading, setPwLoading] = useState(false);
   const [pwMsg, setPwMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const formatSubmissionDate = (ts: TaskSubmission['createdAt']): string => {
+    if (!ts || typeof ts.toDate !== 'function') return 'Baru saja dikirim';
+    return ts.toDate().toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const handleAddFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const incoming = Array.from(fileList);
+    const oversized = incoming.filter((f) => f.size > MAX_TASK_FILE_BYTES);
+    const valid = incoming.filter((f) => f.size <= MAX_TASK_FILE_BYTES);
+
+    if (oversized.length > 0) {
+      setTaskMsg({
+        type: 'err',
+        text: `File "${oversized[0].name}" (${formatBytesLabel(oversized[0].size)}) melebihi batas maksimal 25 MB.`,
+      });
+    } else {
+      setTaskMsg(null);
+    }
+
+    if (valid.length > 0) {
+      setSelectedFiles((prev) => {
+        const next = [...prev];
+        for (const file of valid) {
+          const exists = next.some(
+            (x) => x.name === file.name && x.size === file.size && x.lastModified === file.lastModified
+          );
+          if (!exists) next.push(file);
+        }
+        return next;
+      });
+    }
+  };
+
   const handleSubmitTask = async (e: React.FormEvent) => {
     e.preventDefault();
     setTaskMsg(null);
     setUploadProgress(null);
+    setUploadStatusText(null);
 
-    const cleanLink = taskLink.trim();
-    if (!title.trim()) {
+    const baseTitle = title.trim();
+    const cleanLinks = taskLinks.map((l) => l.trim()).filter(Boolean);
+
+    if (!baseTitle) {
       setTaskMsg({ type: 'err', text: 'Judul tugas wajib diisi.' });
       return;
     }
-    if (!selectedFile && !cleanLink) {
+    if (selectedFiles.length === 0 && cleanLinks.length === 0) {
       setTaskMsg({
         type: 'err',
-        text: 'Unggah file tugas (maks. 25 MB) atau isi Link Tugas (Google Drive / Canva / YouTube).',
+        text: 'Unggah minimal satu file tugas (maks. 25 MB) atau isi Link Tugas (Google Drive / Canva / YouTube).',
       });
       return;
     }
-    if (cleanLink && !isSafeExternalUrl(cleanLink)) {
+    const invalidLink = cleanLinks.find((l) => !isSafeExternalUrl(l));
+    if (invalidLink) {
       setTaskMsg({
         type: 'err',
-        text: 'Link Tugas harus diawali https:// atau http:// yang valid.',
+        text: `Link Tugas "${invalidLink}" harus diawali https:// atau http:// yang valid.`,
       });
       return;
     }
-    if (selectedFile && selectedFile.size > MAX_TASK_FILE_BYTES) {
+    const oversizedFile = selectedFiles.find((f) => f.size > MAX_TASK_FILE_BYTES);
+    if (oversizedFile) {
       setTaskMsg({
         type: 'err',
-        text: 'Ukuran file maksimal adalah 25 MB.',
+        text: `Ukuran file "${oversizedFile.name}" melebihi batas maksimal 25 MB.`,
       });
       return;
+    }
+
+    // Build separate submission items so multiple files/links are stored independently without overwriting
+    const itemsToCreate: { itemTitle: string; file: File | null; link: string }[] = [];
+    if (selectedFiles.length <= 1 && cleanLinks.length <= 1) {
+      itemsToCreate.push({
+        itemTitle: baseTitle.slice(0, 140),
+        file: selectedFiles[0] || null,
+        link: cleanLinks[0] || '',
+      });
+    } else {
+      selectedFiles.forEach((file, idx) => {
+        const composed = `${baseTitle} — ${file.name}`;
+        itemsToCreate.push({
+          itemTitle: (composed.length <= 140 ? composed : `${baseTitle.slice(0, 90)} (${idx + 1})`).slice(0, 140),
+          file,
+          link: cleanLinks.length === 1 && idx === 0 ? cleanLinks[0] : '',
+        });
+      });
+      if (cleanLinks.length > 1 || selectedFiles.length === 0) {
+        cleanLinks.forEach((link, idx) => {
+          itemsToCreate.push({
+            itemTitle: `${baseTitle.slice(0, 115)} — Tautan ${idx + 1}`,
+            file: null,
+            link,
+          });
+        });
+      }
     }
 
     setSubmitting(true);
     try {
-      let fileName = '';
-      let fileType = '';
-      let fileSize = 0;
-      let fileDataUrl = '';
-      let chunks: string[] = [];
+      const batchTimestamp = Date.now();
+      for (let idx = 0; idx < itemsToCreate.length; idx += 1) {
+        const item = itemsToCreate[idx];
+        let fileName = '';
+        let fileType = '';
+        let fileSize = 0;
+        let fileDataUrl = '';
+        let chunks: string[] = [];
 
-      if (selectedFile) {
-        const processed = await readTaskFileAsDataUrl(selectedFile);
-        fileName = selectedFile.name.slice(0, 175);
-        fileType = processed.type.slice(0, 115);
-        fileSize = processed.size;
+        if (item.file) {
+          setUploadStatusText(
+            itemsToCreate.length > 1
+              ? `Memproses berkas ${idx + 1} dari ${itemsToCreate.length}: ${item.file.name}`
+              : `Memproses berkas: ${item.file.name}`
+          );
+          const processed = await readTaskFileAsDataUrl(item.file);
+          fileName = item.file.name.slice(0, 175);
+          fileType = processed.type.slice(0, 115);
+          fileSize = processed.size;
 
-        if (processed.dataUrl.length <= INLINE_DATA_URL_LIMIT) {
-          fileDataUrl = processed.dataUrl;
-        } else {
-          chunks = splitDataUrlChunks(processed.dataUrl);
-          if (chunks.length > 120) {
-            setTaskMsg({
-              type: 'err',
-              text: 'Ukuran file setelah encoding melebihi batas penyimpanan.',
-            });
-            setSubmitting(false);
-            return;
+          if (processed.dataUrl.length <= INLINE_DATA_URL_LIMIT) {
+            fileDataUrl = processed.dataUrl;
+          } else {
+            chunks = splitDataUrlChunks(processed.dataUrl);
+            if (chunks.length > 120) {
+              setTaskMsg({
+                type: 'err',
+                text: `Ukuran file "${item.file.name}" setelah encoding melebihi batas penyimpanan.`,
+              });
+              setSubmitting(false);
+              return;
+            }
           }
         }
-      }
 
-      const submissionId = `task_${profile.uid}_${Date.now()}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      try {
-        await setDoc(doc(db, 'submissions', submissionId), {
-          id: submissionId,
-          uid: profile.uid,
-          userName: profile.fullName,
-          title: title.trim(),
-          description: description.trim(),
-          taskLink: cleanLink.slice(0, 500),
-          fileName,
-          fileType,
-          fileSize,
-          fileDataUrl,
-          chunkCount: chunks.length,
-          status: 'submitted',
-          score: 0,
-          adminFeedback: '',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const randSuffix = Math.random().toString(36).slice(2, 6);
+        const submissionId = `task_${profile.uid}_${batchTimestamp}_${idx}_${randSuffix}`
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 128);
 
-        if (chunks.length > 0) {
-          setUploadProgress(5);
-          await uploadSubmissionChunks(submissionId, profile.uid, chunks, (pct) =>
-            setUploadProgress(pct)
-          );
+        try {
+          await setDoc(doc(db, 'submissions', submissionId), {
+            id: submissionId,
+            uid: profile.uid,
+            userName: profile.fullName,
+            title: item.itemTitle,
+            description: description.trim(),
+            taskLink: item.link.slice(0, 500),
+            fileName,
+            fileType,
+            fileSize,
+            fileDataUrl,
+            chunkCount: chunks.length,
+            status: 'submitted',
+            score: 0,
+            adminFeedback: '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          if (chunks.length > 0) {
+            setUploadProgress(5);
+            await uploadSubmissionChunks(submissionId, profile.uid, chunks, (pct) => {
+              const overall = Math.round(((idx + pct / 100) / itemsToCreate.length) * 100);
+              setUploadProgress(overall);
+            });
+          } else if (itemsToCreate.length > 1) {
+            setUploadProgress(Math.round(((idx + 1) / itemsToCreate.length) * 100));
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
         }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
       }
 
+      const xpEarnedTotal = 20 * itemsToCreate.length;
       try {
         await updateDoc(doc(db, 'users', profile.uid), {
-          xp: increment(20),
+          xp: increment(xpEarnedTotal),
           lastActiveAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -173,7 +267,10 @@ export const TasksAndProfileView: React.FC<{
           uid: profile.uid,
           userName: profile.fullName,
           event: 'task',
-          detail: `Mengumpulkan tugas: ${title.trim().slice(0, 120)}`,
+          detail:
+            itemsToCreate.length > 1
+              ? `Mengumpulkan ${itemsToCreate.length} tugas: ${baseTitle.slice(0, 100)}`
+              : `Mengumpulkan tugas: ${baseTitle.slice(0, 120)}`,
           createdAt: serverTimestamp(),
         });
       } catch {
@@ -182,12 +279,16 @@ export const TasksAndProfileView: React.FC<{
 
       setTitle('');
       setDescription('');
-      setTaskLink('');
-      setSelectedFile(null);
+      setTaskLinks(['']);
+      setSelectedFiles([]);
       setUploadProgress(null);
+      setUploadStatusText(null);
       setTaskMsg({
         type: 'ok',
-        text: 'Tugas berhasil dikirim (+20 XP)! Menunggu pemeriksaan dan penilaian PJ/Admin.',
+        text:
+          itemsToCreate.length > 1
+            ? `${itemsToCreate.length} tugas berhasil dikirim sebagai item terpisah (+${xpEarnedTotal} XP)! Menunggu pemeriksaan PJ/Admin.`
+            : 'Tugas berhasil dikirim (+20 XP)! Menunggu pemeriksaan dan penilaian PJ/Admin.',
       });
     } catch (err) {
       setTaskMsg({
@@ -354,61 +455,116 @@ export const TasksAndProfileView: React.FC<{
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-[#1F2937]">
-                Link Tugas (Google Drive / Canva / YouTube)
-              </label>
-              <div className="relative mt-1.5">
-                <Link2 className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B7280]" />
-                <input
-                  type="url"
-                  maxLength={500}
-                  value={taskLink}
-                  onChange={(e) => setTaskLink(e.target.value)}
-                  placeholder="https://drive.google.com/... / canva.com/... / youtu.be/..."
-                  className="h-11 w-full rounded-xl border border-[#FBCFE8] bg-[#FDF2F5]/50 pl-10 pr-3.5 text-sm outline-none focus:border-[#DB2777]"
-                />
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-[#1F2937]">
+                  Link Tugas (Google Drive / Canva / YouTube)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setTaskLinks((prev) => (prev.length < 5 ? [...prev, ''] : prev))}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#DB2777] hover:text-[#BE185D] cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                  Tambah Link
+                </button>
+              </div>
+              <div className="mt-1.5 space-y-2">
+                {taskLinks.map((linkVal, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <Link2 className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B7280]" />
+                      <input
+                        type="url"
+                        maxLength={500}
+                        value={linkVal}
+                        onChange={(e) =>
+                          setTaskLinks((prev) =>
+                            prev.map((item, i) => (i === idx ? e.target.value : item))
+                          )
+                        }
+                        placeholder="https://drive.google.com/... / canva.com/... / youtu.be/..."
+                        className="h-11 w-full rounded-xl border border-[#FBCFE8] bg-[#FDF2F5]/50 pl-10 pr-3.5 text-sm outline-none focus:border-[#DB2777]"
+                      />
+                    </div>
+                    {taskLinks.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTaskLinks((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label="Hapus link"
+                        className="flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border border-[#FBCFE8] bg-white text-[#6B7280] hover:bg-[#FDF2F5] hover:text-[#BE185D] cursor-pointer"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
             </div>
 
             <div>
               <label className="block text-xs font-semibold text-[#1F2937]">
-                Unggah File Langsung (PDF, DOCX, Video, Gambar · maks. 25 MB)
+                Unggah File Langsung (Bisa Pilih Banyak File · maks. 25 MB/file)
               </label>
               <label className="mt-1.5 flex min-h-[92px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed border-[#FBCFE8] bg-[#FDF2F5]/40 p-4 text-center hover:border-[#DB2777]">
                 <Paperclip className="h-5 w-5 text-[#DB2777]" />
                 <span className="text-xs font-semibold text-[#1F2937]">
-                  {selectedFile
-                    ? `${selectedFile.name} (${formatBytesLabel(selectedFile.size)})`
-                    : 'Klik untuk memilih file tugas (opsional jika sudah isi link)'}
+                  {selectedFiles.length > 0
+                    ? `${selectedFiles.length} file dipilih — klik untuk menambah file lain`
+                    : 'Klik untuk memilih 1 atau banyak file tugas (opsional jika isi link)'}
                 </span>
                 <span className="text-[11px] text-[#6B7280]">
-                  Mendukung PDF, DOCX, PPTX, TXT, ZIP, Gambar, Audio, Video (maks. 25 MB)
+                  Mendukung PDF, DOCX, PPTX, TXT, ZIP, Gambar, Audio, Video (maks. 25 MB/file)
                 </span>
                 <input
                   type="file"
+                  multiple
                   accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.zip,image/*,video/*,audio/*"
                   onChange={(e) => {
-                    const file = e.target.files?.[0] || null;
-                    if (file && file.size > MAX_TASK_FILE_BYTES) {
-                      setTaskMsg({
-                        type: 'err',
-                        text: `Ukuran file "${file.name}" (${formatBytesLabel(file.size)}) melebihi batas maksimal 25 MB.`,
-                      });
-                      setSelectedFile(null);
-                      return;
-                    }
-                    setTaskMsg(null);
-                    setSelectedFile(file);
+                    handleAddFiles(e.target.files);
+                    e.target.value = '';
                   }}
                   className="hidden"
                 />
               </label>
+
+              {selectedFiles.length > 0 && (
+                <div className="mt-2.5 space-y-1.5">
+                  {selectedFiles.map((file, idx) => (
+                    <div
+                      key={`${file.name}_${file.size}_${file.lastModified}`}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[#FBCFE8] bg-[#FDF2F5]/60 px-3 py-2 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-[#DB2777]" />
+                        <span className="truncate font-medium text-[#1F2937]">{file.name}</span>
+                        <span className="shrink-0 font-mono-tabular text-[11px] text-[#6B7280]">
+                          ({formatBytesLabel(file.size)})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedFiles((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={`Hapus ${file.name}`}
+                        className="shrink-0 rounded-md p-1 text-[#6B7280] hover:bg-white hover:text-[#BE185D] cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {uploadProgress !== null && (
               <div className="space-y-1.5">
                 <div className="flex justify-between text-xs font-medium text-[#BE185D] tabular-nums">
-                  <span>Mengunggah berkas...</span>
+                  <span className="truncate pr-2">
+                    {uploadStatusText || 'Mengunggah berkas...'}
+                  </span>
                   <span>{uploadProgress}%</span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-[#FDF2F5]">
@@ -438,16 +594,25 @@ export const TasksAndProfileView: React.FC<{
               className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#DB2777] px-5 text-sm font-semibold text-white hover:bg-[#BE185D] disabled:opacity-60 cursor-pointer"
             >
               <Send className="h-4 w-4" />
-              {submitting ? 'Mengirim Tugas...' : 'Kirim Tugas (+20 XP)'}
+              {submitting
+                ? 'Mengirim Tugas...'
+                : selectedFiles.length > 1 || taskLinks.filter((l) => l.trim()).length > 1
+                  ? `Kirim Semua Tugas (${Math.max(selectedFiles.length, taskLinks.filter((l) => l.trim()).length)} Item)`
+                  : 'Kirim Tugas (+20 XP)'}
             </button>
           </form>
 
           {/* Submitted Tasks List */}
           <div className="rounded-3xl border border-[#FBCFE8] bg-white p-6 sm:p-7 lg:col-span-7">
-            <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-[#1F2937]">Riwayat Tugas Pribadi</h2>
-              <span className="text-xs font-semibold text-[#BE185D] tabular-nums">
-                {submissions.length} tugas
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-bold text-[#1F2937]">Riwayat Tugas Pribadi</h2>
+                <p className="text-xs text-[#6B7280]">
+                  Setiap tugas tersimpan terpisah dan tidak saling menimpa.
+                </p>
+              </div>
+              <span className="rounded-lg bg-[#FDF2F5] px-3 py-1 text-xs font-semibold text-[#BE185D] tabular-nums border border-[#FBCFE8]">
+                Total {submissions.length} tugas
               </span>
             </div>
 
@@ -456,17 +621,33 @@ export const TasksAndProfileView: React.FC<{
                 Belum ada tugas yang dikumpulkan. Kirim tugas pertama Anda melalui formulir di samping.
               </div>
             ) : (
-              <div className="mt-4 divide-y divide-[#FCE7F3]">
-                {submissions.map((item) => (
-                  <div key={item.id} className="py-4 space-y-2">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-bold text-[#1F2937]">{item.title}</h3>
-                        <p className="mt-0.5 text-xs text-[#6B7280]">
-                          {item.fileName
-                            ? `File: ${item.fileName} (${formatBytesLabel(item.fileSize)})`
-                            : 'Lampiran Link Eksternal'}{' '}
-                          · Status:{' '}
+              <div className="mt-4 space-y-3">
+                {submissions.map((item, index) => (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl border border-[#FCE7F3] bg-[#FDF2F5]/30 p-4 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-md bg-[#FCE7F3] px-2 py-0.5 font-mono-tabular text-[10px] font-bold text-[#BE185D]">
+                            #{submissions.length - index}
+                          </span>
+                          <h3 className="text-sm font-bold text-[#1F2937]">{item.title}</h3>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#6B7280]">
+                          <span className="inline-flex items-center gap-1 font-mono-tabular">
+                            <Calendar className="h-3.5 w-3.5 text-[#DB2777]" />
+                            Dikirim: {formatSubmissionDate(item.createdAt)} WIB
+                          </span>
+                          <span>·</span>
+                          <span>
+                            {item.fileName
+                              ? `File: ${item.fileName} (${formatBytesLabel(item.fileSize)})`
+                              : 'Lampiran Link Eksternal'}
+                          </span>
+                          <span>·</span>
                           <strong
                             className={
                               item.status === 'reviewed'
@@ -482,7 +663,7 @@ export const TasksAndProfileView: React.FC<{
                                 ? 'Perlu Revisi'
                                 : 'Menunggu Review'}
                           </strong>
-                        </p>
+                        </div>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
@@ -491,7 +672,7 @@ export const TasksAndProfileView: React.FC<{
                             href={item.taskLink}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#FBCFE8] bg-white px-3 py-1.5 text-xs font-semibold text-[#DB2777] hover:bg-[#FDF2F5]"
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#FBCFE8] bg-white px-3 py-1.5 text-xs font-semibold text-[#DB2777] hover:bg-[#FDF2F5]"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
                             Buka Link
@@ -502,7 +683,7 @@ export const TasksAndProfileView: React.FC<{
                             type="button"
                             disabled={downloadingId === item.id}
                             onClick={() => void handleDownloadSubmission(item)}
-                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#FBCFE8] bg-[#FDF2F5] px-3 py-1.5 text-xs font-semibold text-[#BE185D] hover:bg-[#FCE7F3] disabled:opacity-50 cursor-pointer"
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#FBCFE8] bg-[#FCE7F3] px-3 py-1.5 text-xs font-semibold text-[#BE185D] hover:bg-[#FBCFE8] disabled:opacity-50 cursor-pointer"
                           >
                             <Download className="h-3.5 w-3.5" />
                             {downloadingId === item.id ? 'Menyiapkan...' : 'Unduh File'}
@@ -512,7 +693,9 @@ export const TasksAndProfileView: React.FC<{
                     </div>
 
                     {item.description && (
-                      <p className="text-xs leading-relaxed text-[#4B5563]">{item.description}</p>
+                      <p className="rounded-xl bg-white/80 px-3 py-2 text-xs leading-relaxed text-[#4B5563] border border-[#FCE7F3]">
+                        {item.description}
+                      </p>
                     )}
 
                     {item.adminFeedback && (

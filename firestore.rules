@@ -27,7 +27,7 @@ service cloud.firestore {
     function isBootstrapAdmin() {
       return isSignedIn() &&
         request.auth.token.email_verified == true &&
-        request.auth.token.email == '0110324031@student.nurulfikri.ac.id';
+        request.auth.token.email in ['0110324031@student.nurulfikri.ac.id', 'salmakarimah14@gmail.com'];
     }
 
     function isAdmin() {
@@ -122,7 +122,7 @@ service cloud.firestore {
           'distanceMeters', 'latitude', 'longitude', 'photoDataUrl', 'notes', 'createdAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'uid', 'userName', 'sessionDate', 'mode', 'status',
+          'id', 'uid', 'userName', 'sessionDate', 'mode', 'status', 'approvalStatus',
           'distanceMeters', 'latitude', 'longitude', 'photoDataUrl', 'notes', 'createdAt'
         ]) &&
         isValidId(data.id) &&
@@ -132,12 +132,52 @@ service cloud.firestore {
         data.sessionDate is string && data.sessionDate.size() >= 10 && data.sessionDate.size() <= 20 &&
         data.mode in ['offline', 'online', 'admin_manual'] &&
         data.status in ['hadir', 'online', 'izin', 'sakit', 'alpha'] &&
+        (!('approvalStatus' in data) || data.approvalStatus in ['pending', 'approved', 'rejected']) &&
         data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 25000000 &&
         data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
         data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
         data.photoDataUrl is string && data.photoDataUrl.size() <= 180000 &&
         data.notes is string && data.notes.size() <= 300 &&
         data.createdAt is timestamp;
+    }
+
+    function isValidAttendanceSession(data, sessionId) {
+      return data.keys().hasAll([
+          'id', 'sessionDate', 'title', 'mode', 'waktuMulaiPresensi',
+          'startedByUid', 'startedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sessionDate', 'title', 'mode', 'waktuMulaiPresensi',
+          'startedByUid', 'startedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == sessionId &&
+        data.sessionDate is string && data.sessionDate.size() >= 10 && data.sessionDate.size() <= 20 &&
+        data.sessionDate == sessionId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.mode in ['offline', 'online', 'holiday'] &&
+        data.waktuMulaiPresensi is timestamp &&
+        isValidId(data.startedByUid) &&
+        data.startedByName is string && data.startedByName.size() >= 1 && data.startedByName.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isWithinPresentWindow(sessionDate) {
+      return exists(/databases/$(database)/documents/attendanceSessions/$(sessionDate)) &&
+        request.time >= get(/databases/$(database)/documents/attendanceSessions/$(sessionDate)).data.waktuMulaiPresensi &&
+        request.time <= get(/databases/$(database)/documents/attendanceSessions/$(sessionDate)).data.waktuMulaiPresensi + duration.value(3, 'h');
+    }
+
+    function isWithinClaimWindow(sessionDate) {
+      return exists(/databases/$(database)/documents/attendanceSessions/$(sessionDate)) &&
+        request.time >= get(/databases/$(database)/documents/attendanceSessions/$(sessionDate)).data.waktuMulaiPresensi &&
+        request.time <= get(/databases/$(database)/documents/attendanceSessions/$(sessionDate)).data.waktuMulaiPresensi + duration.value(24, 'h');
+    }
+
+    function isPastAlphaWindow(sessionDate) {
+      return exists(/databases/$(database)/documents/attendanceSessions/$(sessionDate)) &&
+        request.time > get(/databases/$(database)/documents/attendanceSessions/$(sessionDate)).data.waktuMulaiPresensi + duration.value(24, 'h');
     }
 
     function isValidPrayersMap(p) {
@@ -155,7 +195,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'uid', 'date', 'prayers', 'sunnahFasting',
-          'istighfarCount', 'tilawahPages', 'isHaid', 'haidStartAt',
+          'fastingType', 'ramadanFastingStatus',
+          'istighfarCount', 'tilawahPages', 'tilawahAyat', 'isHaid', 'haidStartAt',
           'haidStatus', 'haidSuciAt',
           'tilawahDetail', 'tilawahSource', 'xpEarned', 'createdAt', 'updatedAt'
         ]) &&
@@ -165,8 +206,11 @@ service cloud.firestore {
         data.date is string && data.date.size() >= 10 && data.date.size() <= 20 &&
         isValidPrayersMap(data.prayers) &&
         data.sunnahFasting is bool &&
+        (!('fastingType' in data) || data.fastingType in ['none', 'sunnah', 'qadha']) &&
+        (!('ramadanFastingStatus' in data) || data.ramadanFastingStatus in ['none', 'puasa', 'uzur_haid']) &&
         data.istighfarCount is number && data.istighfarCount >= 0 && data.istighfarCount <= 10000 &&
         data.tilawahPages is number && data.tilawahPages >= 0 && data.tilawahPages <= 604 &&
+        (!('tilawahAyat' in data) || (data.tilawahAyat is number && data.tilawahAyat >= 0 && data.tilawahAyat <= 6236)) &&
         data.isHaid is bool &&
         data.haidStartAt is string && data.haidStartAt.size() <= 40 &&
         (!('haidStatus' in data) || data.haidStatus in ['none', 'active', 'suci']) &&
@@ -416,17 +460,53 @@ service cloud.firestore {
       allow list: if isBootstrapAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(recordId) && isValidAttendance(incoming(), recordId) && incoming().createdAt == request.time && (
         isAdmin() ||
-        (isActiveUser() && incoming().uid == request.auth.uid && incoming().mode in ['offline', 'online'] && incoming().status in ['hadir', 'online'])
+        (
+          isActiveUser() &&
+          incoming().uid == request.auth.uid &&
+          incoming().mode in ['offline', 'online'] &&
+          (
+            (incoming().status in ['hadir', 'online'] && incoming().photoDataUrl.size() > 0 && isWithinPresentWindow(incoming().sessionDate)) ||
+            (incoming().status in ['izin', 'sakit'] && incoming().approvalStatus == 'pending' && incoming().notes.size() >= 3 && isWithinClaimWindow(incoming().sessionDate)) ||
+            (incoming().status == 'alpha' && isPastAlphaWindow(incoming().sessionDate))
+          )
+        )
       );
-      allow update: if isValidId(recordId) && isAdmin() && isValidAttendance(incoming(), recordId) && incoming().uid == existing().uid && incoming().createdAt == existing().createdAt;
+      allow update: if isValidId(recordId) && isValidAttendance(incoming(), recordId) &&
+        incoming().uid == existing().uid &&
+        incoming().sessionDate == existing().sessionDate &&
+        incoming().createdAt == existing().createdAt && (
+          isAdmin() ||
+          (
+            isActiveUser() &&
+            existing().uid == request.auth.uid &&
+            existing().approvalStatus == 'rejected' &&
+            incoming().status == 'alpha' &&
+            isPastAlphaWindow(existing().sessionDate) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes'])
+          )
+        );
       allow delete: if isValidId(recordId) && isAdmin();
+    }
+
+    match /attendanceSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (isAdmin() || isActiveUser());
+      allow list: if isAdmin() || (isActiveUser() && resource.data.mode in ['offline', 'online', 'holiday']);
+      allow create: if isValidId(sessionId) && isAdmin() && isValidAttendanceSession(incoming(), sessionId) &&
+        incoming().startedByUid == request.auth.uid &&
+        incoming().waktuMulaiPresensi == request.time &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId) && isAdmin() && isValidAttendanceSession(incoming(), sessionId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(sessionId) && isAdmin();
     }
 
     match /mutabaah/{entryId} {
       allow get: if entryId is string && entryId.size() <= 150 && entryId.matches('^[a-zA-Z0-9_\\-]+$') && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
       allow list: if isBootstrapAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if entryId is string && entryId.size() <= 150 && entryId.matches('^[a-zA-Z0-9_\\-]+$') &&
-        isActiveUser() && isValidMutabaah(incoming(), entryId) && incoming().uid == request.auth.uid &&
+        (isAdmin() || isActiveUser()) && isValidMutabaah(incoming(), entryId) && incoming().uid == request.auth.uid &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if entryId is string && entryId.size() <= 150 && entryId.matches('^[a-zA-Z0-9_\\-]+$') &&
         isValidMutabaah(incoming(), entryId) && incoming().uid == existing().uid &&
@@ -434,7 +514,8 @@ service cloud.firestore {
           isAdmin() ||
           (isActiveUser() && existing().uid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'prayers', 'sunnahFasting', 'istighfarCount', 'tilawahPages',
+              'prayers', 'sunnahFasting', 'fastingType', 'ramadanFastingStatus',
+              'istighfarCount', 'tilawahPages', 'tilawahAyat',
               'isHaid', 'haidStartAt', 'haidStatus', 'haidSuciAt',
               'tilawahDetail', 'tilawahSource', 'xpEarned', 'updatedAt'
             ]))

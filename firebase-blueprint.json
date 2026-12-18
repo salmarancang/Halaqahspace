@@ -65,6 +65,7 @@
         "sessionDate": { "type": "string", "minLength": 10, "maxLength": 20 },
         "mode": { "type": "string", "enum": ["offline", "online", "admin_manual"] },
         "status": { "type": "string", "enum": ["hadir", "online", "izin", "sakit", "alpha"] },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "distanceMeters": { "type": "number" },
         "latitude": { "type": "number" },
         "longitude": { "type": "number" },
@@ -73,6 +74,23 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "uid", "userName", "sessionDate", "mode", "status", "distanceMeters", "latitude", "longitude", "photoDataUrl", "notes", "createdAt"]
+    },
+    "AttendanceSession": {
+      "title": "AttendanceSession",
+      "description": "Meeting session anchor opened when Super Admin submits attendance, storing waktuMulaiPresensi for 3h and 24h windows.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionDate": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "mode": { "type": "string", "enum": ["offline", "online", "holiday"] },
+        "waktuMulaiPresensi": { "type": "string", "format": "date-time" },
+        "startedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "startedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sessionDate", "title", "mode", "waktuMulaiPresensi", "startedByUid", "startedByName", "createdAt", "updatedAt"]
     },
     "MutabaahEntry": {
       "title": "MutabaahEntry",
@@ -84,8 +102,11 @@
         "date": { "type": "string", "minLength": 10, "maxLength": 20 },
         "prayers": { "type": "object" },
         "sunnahFasting": { "type": "boolean" },
+        "fastingType": { "type": "string", "enum": ["none", "sunnah", "qadha"] },
+        "ramadanFastingStatus": { "type": "string", "enum": ["none", "puasa", "uzur_haid"] },
         "istighfarCount": { "type": "number" },
         "tilawahPages": { "type": "number" },
+        "tilawahAyat": { "type": "number" },
         "isHaid": { "type": "boolean" },
         "haidStartAt": { "type": "string", "maxLength": 40 },
         "haidStatus": { "type": "string", "enum": ["none", "active", "suci"] },
@@ -279,6 +300,10 @@
     "/attendance/{recordId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },
       "description": "Personal attendance and live selfie records isolated per UID."
+    },
+    "/attendanceSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AttendanceSession" },
+      "description": "Meeting session start timestamps anchored when Admin checks in."
     },
     "/mutabaah/{entryId}": {
       "schema": { "$ref": "#/entities/MutabaahEntry" },

@@ -13,9 +13,9 @@ import {
 import {
   Bell,
   BellRing,
-  BookmarkCheck,
   BookOpen,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -37,9 +37,15 @@ import {
   KhatamanRoomStatus,
   KhatamanSlot,
   loadTodayMushafReading,
+  MushafReadingSession,
   saveMushafReading,
   UserProfile,
 } from '../types';
+import {
+  getJuzForSurahAyah,
+  getMadinahSurah,
+  getSurahPageBounds,
+} from '../utils/quranMadinah';
 
 interface PrayerTimings {
   Fajr: string;
@@ -161,6 +167,7 @@ export const QuranKhatamanView: React.FC<{
   const [surahs, setSurahs] = useState<SurahSummary[]>([]);
   const [selectedSurahNum, setSelectedSurahNum] = useState<number>(1);
   const [surahDetail, setSurahDetail] = useState<SurahDetail | null>(null);
+  const [surahAyahPages, setSurahAyahPages] = useState<Record<number, number>>({});
   const [surahSearch, setSurahSearch] = useState('');
   const [loadingSurah, setLoadingSurah] = useState(false);
 
@@ -175,6 +182,9 @@ export const QuranKhatamanView: React.FC<{
   const [loadingPage, setLoadingPage] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
 
+  const [mushafSession, setMushafSession] = useState<MushafReadingSession | null>(() =>
+    loadTodayMushafReading(profile.uid)
+  );
   const [trackedRange, setTrackedRange] = useState<string>(() => {
     const existing = loadTodayMushafReading(profile.uid);
     return existing ? formatMushafRange(existing) : '';
@@ -292,28 +302,76 @@ export const QuranKhatamanView: React.FC<{
       });
   }, [subTab, surahs.length]);
 
-  // Load Surah Detail (Per Surat)
+  // Load Surah Detail (Per Surat) + Exact Madinah Mushaf Pages per Ayah
   useEffect(() => {
     if (subTab !== 'mushaf' || mushafMode !== 'surat') return;
+    let active = true;
     setLoadingSurah(true);
-    fetch(`https://equran.id/api/v2/surat/${selectedSurahNum}`)
-      .then((r) => r.json())
-      .then((json: { data?: SurahDetail }) => {
-        if (json.data) {
-          setSurahDetail(json.data);
-          const session = saveMushafReading(profile.uid, {
-            mode: 'surat',
-            startLabel: `${json.data.namaLatin} 1`,
-            endLabel: `${json.data.namaLatin} ${json.data.jumlahAyat}`,
-            pagesEstimated: Math.max(1, Math.round(json.data.jumlahAyat / 15)),
-          });
-          setTrackedRange(formatMushafRange(session));
+
+    Promise.all([
+      fetch(`https://equran.id/api/v2/surat/${selectedSurahNum}`).then((r) => r.json()),
+      fetch(`https://api.alquran.cloud/v1/surah/${selectedSurahNum}/quran-uthmani`)
+        .then((r) => r.json())
+        .catch(() => null),
+    ])
+      .then(
+        ([eqJson, cloudJson]: [
+          { data?: SurahDetail },
+          { data?: { ayahs?: { numberInSurah: number; page: number }[] } } | null,
+        ]) => {
+          if (!active) return;
+          if (eqJson.data) {
+            setSurahDetail(eqJson.data);
+
+            const pageMap: Record<number, number> = {};
+            const cloudAyahs = cloudJson?.data?.ayahs || [];
+            for (const ca of cloudAyahs) {
+              if (typeof ca.numberInSurah === 'number' && typeof ca.page === 'number') {
+                pageMap[ca.numberInSurah] = ca.page;
+              }
+            }
+            setSurahAyahPages(pageMap);
+
+            const fallbackBounds = getSurahPageBounds(eqJson.data.nomor);
+            const firstPage = pageMap[1] || fallbackBounds.startPage;
+            const lastPage =
+              pageMap[eqJson.data.jumlahAyat] ||
+              (cloudAyahs.length > 0 ? cloudAyahs[cloudAyahs.length - 1].page : fallbackBounds.endPage);
+            const surahDisplayName = getMadinahSurah(eqJson.data.nomor).namaLatin || eqJson.data.namaLatin;
+
+            const session = saveMushafReading(profile.uid, {
+              mode: 'surat',
+              startLabel: `${surahDisplayName} 1`,
+              endLabel: `${surahDisplayName} ${eqJson.data.jumlahAyat}`,
+              startSurah: eqJson.data.nomor,
+              startAyah: 1,
+              startPage: firstPage,
+              startJuz: getJuzForSurahAyah(eqJson.data.nomor, 1),
+              startSurahName: surahDisplayName,
+              endSurah: eqJson.data.nomor,
+              endAyah: eqJson.data.jumlahAyat,
+              endPage: lastPage,
+              endJuz: getJuzForSurahAyah(eqJson.data.nomor, eqJson.data.jumlahAyat),
+              endSurahName: surahDisplayName,
+              isAutoLoad: true,
+            });
+            setMushafSession(session);
+            setTrackedRange(formatMushafRange(session));
+          }
         }
-      })
+      )
       .catch(() => {
+        if (!active) return;
         setSurahDetail(null);
+        setSurahAyahPages({});
       })
-      .finally(() => setLoadingSurah(false));
+      .finally(() => {
+        if (active) setLoadingSurah(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, [subTab, mushafMode, selectedSurahNum, profile.uid]);
 
   // Load Juz Detail (Per Juz 1..30)
@@ -349,20 +407,30 @@ export const QuranKhatamanView: React.FC<{
             translation: idByNum.get(a.number) || idAyahs[idx]?.text || '',
             surahNumber: a.surah.number,
             surahName: a.surah.name,
-            surahLatin: a.surah.englishName,
+            surahLatin: getMadinahSurah(a.surah.number).namaLatin || a.surah.englishName,
           }));
           setJuzAyahs(merged);
 
           if (merged.length > 0) {
             const first = merged[0];
             const last = merged[merged.length - 1];
-            const pagesCount = new Set(merged.map((m) => m.page)).size;
             const session = saveMushafReading(profile.uid, {
               mode: 'juz',
               startLabel: `${first.surahLatin} ${first.numberInSurah}`,
               endLabel: `${last.surahLatin} ${last.numberInSurah}`,
-              pagesEstimated: Math.max(1, pagesCount),
+              startSurah: first.surahNumber,
+              startAyah: first.numberInSurah,
+              startPage: first.page,
+              startJuz: first.juz,
+              startSurahName: first.surahLatin,
+              endSurah: last.surahNumber,
+              endAyah: last.numberInSurah,
+              endPage: last.page,
+              endJuz: last.juz,
+              endSurahName: last.surahLatin,
+              isAutoLoad: true,
             });
+            setMushafSession(session);
             setTrackedRange(formatMushafRange(session));
           }
         }
@@ -414,7 +482,7 @@ export const QuranKhatamanView: React.FC<{
             translation: idByNum.get(a.number) || idAyahs[idx]?.text || '',
             surahNumber: a.surah.number,
             surahName: a.surah.name,
-            surahLatin: a.surah.englishName,
+            surahLatin: getMadinahSurah(a.surah.number).namaLatin || a.surah.englishName,
           }));
           setPageAyahs(merged);
 
@@ -425,8 +493,21 @@ export const QuranKhatamanView: React.FC<{
               mode: 'halaman',
               startLabel: `${first.surahLatin} ${first.numberInSurah}`,
               endLabel: `${last.surahLatin} ${last.numberInSurah}`,
+              startSurah: first.surahNumber,
+              startAyah: first.numberInSurah,
+              startPage: selectedPage,
+              startJuz: first.juz,
+              startSurahName: first.surahLatin,
+              endSurah: last.surahNumber,
+              endAyah: last.numberInSurah,
+              endPage: selectedPage,
+              endJuz: last.juz,
+              endSurahName: last.surahLatin,
               pageNumber: selectedPage,
+              isFullPageSelection: true,
+              isAutoLoad: true,
             });
+            setMushafSession(session);
             setTrackedRange(formatMushafRange(session));
           }
         }
@@ -447,18 +528,104 @@ export const QuranKhatamanView: React.FC<{
 
   const markAyahPosition = (
     mode: 'surat' | 'juz' | 'halaman',
-    label: string,
+    pos: {
+      surahNum: number;
+      ayahNum: number;
+      surahName: string;
+      page: number;
+      juz?: number;
+    },
     kind: 'start' | 'end',
-    pageNum?: number
+    fallbackStart?: {
+      surahNum: number;
+      ayahNum: number;
+      surahName: string;
+      page: number;
+      juz?: number;
+    },
+    isFullPageSelection?: boolean
   ) => {
     const existing = loadTodayMushafReading(profile.uid);
+    const currentLabel = `${pos.surahName} ${pos.ayahNum}`;
+    const currentJuz = pos.juz || getJuzForSurahAyah(pos.surahNum, pos.ayahNum);
+
+    const resolvedStartSurah =
+      kind === 'start'
+        ? pos.surahNum
+        : existing?.startSurah ?? fallbackStart?.surahNum ?? pos.surahNum;
+    const resolvedStartAyah =
+      kind === 'start'
+        ? pos.ayahNum
+        : existing?.startAyah ?? fallbackStart?.ayahNum ?? pos.ayahNum;
+    const resolvedStartName =
+      kind === 'start'
+        ? pos.surahName
+        : existing?.startSurah
+          ? getMadinahSurah(existing.startSurah).namaLatin
+          : fallbackStart?.surahName || pos.surahName;
+    const resolvedStartPage =
+      kind === 'start'
+        ? pos.page
+        : existing?.startPage ?? fallbackStart?.page ?? pos.page;
+    const resolvedStartJuz =
+      kind === 'start'
+        ? currentJuz
+        : existing?.startJuz ?? fallbackStart?.juz ?? currentJuz;
+    const resolvedStartLabel = `${resolvedStartName} ${resolvedStartAyah}`;
+
+    const useExistingEnd = kind === 'start' && Boolean(existing?.userMarked && existing.endSurah && existing.endAyah);
+    const resolvedEndSurah =
+      kind === 'end'
+        ? pos.surahNum
+        : useExistingEnd
+          ? existing!.endSurah!
+          : pos.surahNum;
+    const resolvedEndAyah =
+      kind === 'end'
+        ? pos.ayahNum
+        : useExistingEnd
+          ? existing!.endAyah!
+          : pos.ayahNum;
+    const resolvedEndName =
+      kind === 'end'
+        ? pos.surahName
+        : useExistingEnd
+          ? getMadinahSurah(existing!.endSurah!).namaLatin
+          : pos.surahName;
+    const resolvedEndPage =
+      kind === 'end'
+        ? pos.page
+        : useExistingEnd && typeof existing?.endPage === 'number'
+          ? existing.endPage
+          : pos.page;
+    const resolvedEndJuz =
+      kind === 'end'
+        ? currentJuz
+        : useExistingEnd && typeof existing?.endJuz === 'number'
+          ? existing.endJuz
+          : currentJuz;
+    const resolvedEndLabel = kind === 'end' ? currentLabel : `${resolvedEndName} ${resolvedEndAyah}`;
+
     const session = saveMushafReading(profile.uid, {
       mode,
-      startLabel: kind === 'start' ? label : existing?.startLabel || label,
-      endLabel: kind === 'end' ? label : existing?.endLabel || label,
-      pageNumber: pageNum,
+      startLabel: resolvedStartLabel,
+      endLabel: resolvedEndLabel,
+      startSurah: resolvedStartSurah,
+      startAyah: resolvedStartAyah,
+      startPage: resolvedStartPage,
+      startJuz: resolvedStartJuz,
+      startSurahName: resolvedStartName,
+      endSurah: resolvedEndSurah,
+      endAyah: resolvedEndAyah,
+      endPage: resolvedEndPage,
+      endJuz: resolvedEndJuz,
+      endSurahName: resolvedEndName,
+      pageNumber: pos.page,
+      isFullPageSelection,
       resetStart: kind === 'start',
+      userMarked: true,
     });
+    setMushafSession(session);
     setTrackedRange(formatMushafRange(session));
   };
 
@@ -1134,14 +1301,45 @@ export const QuranKhatamanView: React.FC<{
               ))}
             </div>
 
-            <div className="flex items-center gap-2 text-xs text-[#6B7280]">
-              <BookmarkCheck className="h-4 w-4 shrink-0 text-[#DB2777]" />
-              <span>
-                Terekam untuk Mutabaah:{' '}
-                <strong className="text-[#BE185D]">
-                  {trackedRange || 'Pilih bacaan untuk mulai merekam'}
-                </strong>
+            <div className="flex items-center gap-3 rounded-2xl border-2 border-[#DB2777]/35 bg-[#FCE7F3] px-4 py-2.5 shadow-sm">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white shadow-xs">
+                <CheckCircle2 className="h-4 w-4" />
               </span>
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="text-[11px] font-bold uppercase tracking-wide text-[#9D174D]">
+                  Terekam untuk Mutabaah (Standar Mushaf Madinah)
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong className="text-sm sm:text-base font-bold text-[#1F2937]">
+                    {trackedRange || 'Pilih bacaan untuk mulai merekam'}
+                  </strong>
+                </div>
+                {mushafSession && (
+                  <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold text-[#BE185D] tabular-nums">
+                    {(mushafSession.ayahCount || 0) >= 1 && (
+                      <span className="rounded-md border border-[#FBCFE8] bg-white px-2 py-0.5">
+                        {mushafSession.ayahCount} Ayat
+                      </span>
+                    )}
+                    {!mushafSession.isLessThanOnePage &&
+                      (mushafSession.pageSpan ?? mushafSession.pagesEstimated) >= 1 && (
+                        <span className="rounded-md border border-[#FBCFE8] bg-white px-2 py-0.5">
+                          {mushafSession.pageSpan ?? mushafSession.pagesEstimated} Halaman
+                        </span>
+                      )}
+                    {(mushafSession.surahCount || 0) >= 1 && (
+                      <span className="rounded-md border border-[#FBCFE8] bg-white px-2 py-0.5">
+                        {mushafSession.surahCount} Surat
+                      </span>
+                    )}
+                    {(mushafSession.juzCount || 0) >= 1 && (
+                      <span className="rounded-md border border-[#FBCFE8] bg-white px-2 py-0.5">
+                        {mushafSession.juzCount} Juz
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1219,15 +1417,61 @@ export const QuranKhatamanView: React.FC<{
                       </span>
                     </div>
 
-                    <div className="max-h-[560px] space-y-6 overflow-y-auto pr-2">
+                    <div className="max-h-[560px] space-y-5 overflow-y-auto pr-2">
                       {surahDetail.ayat.map((a) => {
-                        const ayahRef = `${surahDetail.namaLatin} ${a.nomorAyat}`;
+                        const surahDisplayName =
+                          getMadinahSurah(surahDetail.nomor).namaLatin || surahDetail.namaLatin;
+                        const ayahRef = `${surahDisplayName} ${a.nomorAyat}`;
+                        const fallbackBounds = getSurahPageBounds(surahDetail.nomor);
+                        const ayahPage = surahAyahPages[a.nomorAyat] || fallbackBounds.startPage;
+                        const firstAyahPage = surahAyahPages[1] || fallbackBounds.startPage;
+                        const ayahJuz = getJuzForSurahAyah(surahDetail.nomor, a.nomorAyat);
+                        const firstAyahJuz = getJuzForSurahAyah(surahDetail.nomor, 1);
+                        const isMarkedStart = Boolean(
+                          mushafSession?.userMarked &&
+                            (mushafSession.startSurah
+                              ? mushafSession.startSurah === surahDetail.nomor &&
+                                mushafSession.startAyah === a.nomorAyat
+                              : mushafSession.startLabel === ayahRef)
+                        );
+                        const isMarkedEnd = Boolean(
+                          mushafSession?.userMarked &&
+                            (mushafSession.endSurah
+                              ? mushafSession.endSurah === surahDetail.nomor &&
+                                mushafSession.endAyah === a.nomorAyat
+                              : mushafSession.endLabel === ayahRef)
+                        );
+
                         return (
-                          <div key={a.nomorAyat} className="border-b border-[#FDF2F5] pb-5">
+                          <div
+                            key={a.nomorAyat}
+                            className={`transition-all ${
+                              isMarkedStart && isMarkedEnd
+                                ? 'rounded-2xl border-2 border-[#DB2777] bg-[#FCE7F3]/75 p-4 shadow-sm'
+                                : isMarkedStart
+                                  ? 'rounded-2xl border-2 border-[#DB2777]/70 bg-[#FDF2F5] p-4 shadow-sm'
+                                  : isMarkedEnd
+                                    ? 'rounded-2xl border-2 border-emerald-500/75 bg-emerald-50/75 p-4 shadow-sm'
+                                    : 'border-b border-[#FDF2F5] pb-5'
+                            }`}
+                          >
                             <div className="flex items-start justify-between gap-4">
-                              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#FCE7F3] font-mono-tabular text-xs font-bold text-[#BE185D]">
-                                {a.nomorAyat}
-                              </span>
+                              <div className="shrink-0 space-y-1">
+                                <span
+                                  className={`inline-flex h-8 w-8 items-center justify-center rounded-lg font-mono-tabular text-xs font-bold ${
+                                    isMarkedStart
+                                      ? 'bg-[#DB2777] text-white'
+                                      : isMarkedEnd
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-[#FCE7F3] text-[#BE185D]'
+                                  }`}
+                                >
+                                  {a.nomorAyat}
+                                </span>
+                                <span className="block text-center text-[10px] font-medium text-[#6B7280] tabular-nums">
+                                  Hal. {ayahPage}
+                                </span>
+                              </div>
                               <p className="font-arabic flex-1 text-right text-2xl text-[#1F2937]">
                                 {a.teksArab}
                               </p>
@@ -1236,20 +1480,68 @@ export const QuranKhatamanView: React.FC<{
                             <p className="mt-1.5 text-sm leading-relaxed text-[#4B5563]">
                               {a.teksIndonesia}
                             </p>
-                            <div className="mt-2.5 flex flex-wrap gap-2">
+                            <div className="mt-3 flex flex-wrap gap-2">
                               <button
                                 type="button"
-                                onClick={() => markAyahPosition('surat', ayahRef, 'start')}
-                                className="rounded-lg border border-[#FBCFE8] bg-[#FDF2F5] px-2.5 py-1 text-[11px] font-medium text-[#6B7280] hover:text-[#BE185D] cursor-pointer"
+                                onClick={() =>
+                                  markAyahPosition(
+                                    'surat',
+                                    {
+                                      surahNum: surahDetail.nomor,
+                                      ayahNum: a.nomorAyat,
+                                      surahName: surahDisplayName,
+                                      page: ayahPage,
+                                      juz: ayahJuz,
+                                    },
+                                    'start',
+                                    {
+                                      surahNum: surahDetail.nomor,
+                                      ayahNum: 1,
+                                      surahName: surahDisplayName,
+                                      page: firstAyahPage,
+                                      juz: firstAyahJuz,
+                                    }
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition-colors cursor-pointer ${
+                                  isMarkedStart
+                                    ? 'border-[#DB2777] bg-[#DB2777] font-bold text-white shadow-sm'
+                                    : 'border-[#FBCFE8] bg-[#FDF2F5] font-medium text-[#6B7280] hover:text-[#BE185D]'
+                                }`}
                               >
-                                Tandai Mulai ({ayahRef})
+                                {isMarkedStart && <Check className="h-3.5 w-3.5" />}
+                                {isMarkedStart ? `Mulai Ditandai (${ayahRef})` : `Tandai Mulai (${ayahRef})`}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => markAyahPosition('surat', ayahRef, 'end')}
-                                className="rounded-lg border border-[#FBCFE8] bg-[#FCE7F3]/70 px-2.5 py-1 text-[11px] font-semibold text-[#BE185D] hover:bg-[#FCE7F3] cursor-pointer"
+                                onClick={() =>
+                                  markAyahPosition(
+                                    'surat',
+                                    {
+                                      surahNum: surahDetail.nomor,
+                                      ayahNum: a.nomorAyat,
+                                      surahName: surahDisplayName,
+                                      page: ayahPage,
+                                      juz: ayahJuz,
+                                    },
+                                    'end',
+                                    {
+                                      surahNum: surahDetail.nomor,
+                                      ayahNum: 1,
+                                      surahName: surahDisplayName,
+                                      page: firstAyahPage,
+                                      juz: firstAyahJuz,
+                                    }
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition-colors cursor-pointer ${
+                                  isMarkedEnd
+                                    ? 'border-emerald-600 bg-emerald-600 font-bold text-white shadow-sm'
+                                    : 'border-[#FBCFE8] bg-[#FCE7F3]/70 font-semibold text-[#BE185D] hover:bg-[#FCE7F3]'
+                                }`}
                               >
-                                Tandai Terakhir Dibaca
+                                {isMarkedEnd && <Check className="h-3.5 w-3.5" />}
+                                {isMarkedEnd ? `Terakhir Dibaca (${ayahRef})` : 'Tandai Terakhir Dibaca'}
                               </button>
                             </div>
                           </div>
@@ -1331,11 +1623,27 @@ export const QuranKhatamanView: React.FC<{
                 ) : juzError ? (
                   <div className="py-12 text-center text-sm text-rose-700">{juzError}</div>
                 ) : (
-                  <div className="mt-5 max-h-[560px] space-y-6 overflow-y-auto pr-2">
+                  <div className="mt-5 max-h-[560px] space-y-5 overflow-y-auto pr-2">
                     {juzAyahs.map((a, index) => {
                       const showSurahHeader =
                         index === 0 || juzAyahs[index - 1].surahNumber !== a.surahNumber;
                       const ayahRef = `${a.surahLatin} ${a.numberInSurah}`;
+                      const firstJuzAyah = juzAyahs[0];
+                      const isMarkedStart = Boolean(
+                        mushafSession?.userMarked &&
+                          (mushafSession.startSurah
+                            ? mushafSession.startSurah === a.surahNumber &&
+                              mushafSession.startAyah === a.numberInSurah
+                            : mushafSession.startLabel === ayahRef)
+                      );
+                      const isMarkedEnd = Boolean(
+                        mushafSession?.userMarked &&
+                          (mushafSession.endSurah
+                            ? mushafSession.endSurah === a.surahNumber &&
+                              mushafSession.endAyah === a.numberInSurah
+                            : mushafSession.endLabel === ayahRef)
+                      );
+
                       return (
                         <div key={a.number} className="space-y-4">
                           {showSurahHeader && (
@@ -1349,10 +1657,28 @@ export const QuranKhatamanView: React.FC<{
                             </div>
                           )}
 
-                          <div className="border-b border-[#FDF2F5] pb-5">
+                          <div
+                            className={`transition-all ${
+                              isMarkedStart && isMarkedEnd
+                                ? 'rounded-2xl border-2 border-[#DB2777] bg-[#FCE7F3]/75 p-4 shadow-sm'
+                                : isMarkedStart
+                                  ? 'rounded-2xl border-2 border-[#DB2777]/70 bg-[#FDF2F5] p-4 shadow-sm'
+                                  : isMarkedEnd
+                                    ? 'rounded-2xl border-2 border-emerald-500/75 bg-emerald-50/75 p-4 shadow-sm'
+                                    : 'border-b border-[#FDF2F5] pb-5'
+                            }`}
+                          >
                             <div className="flex items-start justify-between gap-4">
                               <div className="shrink-0 space-y-1">
-                                <span className="inline-flex h-8 min-w-[2rem] items-center justify-center rounded-lg bg-[#FCE7F3] px-2 font-mono-tabular text-xs font-bold text-[#BE185D]">
+                                <span
+                                  className={`inline-flex h-8 min-w-[2rem] items-center justify-center rounded-lg px-2 font-mono-tabular text-xs font-bold ${
+                                    isMarkedStart
+                                      ? 'bg-[#DB2777] text-white'
+                                      : isMarkedEnd
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-[#FCE7F3] text-[#BE185D]'
+                                  }`}
+                                >
                                   {a.numberInSurah}
                                 </span>
                                 <span className="block text-[10px] text-[#6B7280] tabular-nums">
@@ -1366,20 +1692,68 @@ export const QuranKhatamanView: React.FC<{
                             <p className="mt-2.5 text-sm leading-relaxed text-[#4B5563]">
                               {a.translation}
                             </p>
-                            <div className="mt-2.5 flex flex-wrap gap-2">
+                            <div className="mt-3 flex flex-wrap gap-2">
                               <button
                                 type="button"
-                                onClick={() => markAyahPosition('juz', ayahRef, 'start', a.page)}
-                                className="rounded-lg border border-[#FBCFE8] bg-[#FDF2F5] px-2.5 py-1 text-[11px] font-medium text-[#6B7280] hover:text-[#BE185D] cursor-pointer"
+                                onClick={() =>
+                                  markAyahPosition(
+                                    'juz',
+                                    {
+                                      surahNum: a.surahNumber,
+                                      ayahNum: a.numberInSurah,
+                                      surahName: a.surahLatin,
+                                      page: a.page,
+                                      juz: a.juz,
+                                    },
+                                    'start',
+                                    {
+                                      surahNum: firstJuzAyah.surahNumber,
+                                      ayahNum: firstJuzAyah.numberInSurah,
+                                      surahName: firstJuzAyah.surahLatin,
+                                      page: firstJuzAyah.page,
+                                      juz: firstJuzAyah.juz,
+                                    }
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition-colors cursor-pointer ${
+                                  isMarkedStart
+                                    ? 'border-[#DB2777] bg-[#DB2777] font-bold text-white shadow-sm'
+                                    : 'border-[#FBCFE8] bg-[#FDF2F5] font-medium text-[#6B7280] hover:text-[#BE185D]'
+                                }`}
                               >
-                                Tandai Mulai ({ayahRef})
+                                {isMarkedStart && <Check className="h-3.5 w-3.5" />}
+                                {isMarkedStart ? `Mulai Ditandai (${ayahRef})` : `Tandai Mulai (${ayahRef})`}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => markAyahPosition('juz', ayahRef, 'end', a.page)}
-                                className="rounded-lg border border-[#FBCFE8] bg-[#FCE7F3]/70 px-2.5 py-1 text-[11px] font-semibold text-[#BE185D] hover:bg-[#FCE7F3] cursor-pointer"
+                                onClick={() =>
+                                  markAyahPosition(
+                                    'juz',
+                                    {
+                                      surahNum: a.surahNumber,
+                                      ayahNum: a.numberInSurah,
+                                      surahName: a.surahLatin,
+                                      page: a.page,
+                                      juz: a.juz,
+                                    },
+                                    'end',
+                                    {
+                                      surahNum: firstJuzAyah.surahNumber,
+                                      ayahNum: firstJuzAyah.numberInSurah,
+                                      surahName: firstJuzAyah.surahLatin,
+                                      page: firstJuzAyah.page,
+                                      juz: firstJuzAyah.juz,
+                                    }
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition-colors cursor-pointer ${
+                                  isMarkedEnd
+                                    ? 'border-emerald-600 bg-emerald-600 font-bold text-white shadow-sm'
+                                    : 'border-[#FBCFE8] bg-[#FCE7F3]/70 font-semibold text-[#BE185D] hover:bg-[#FCE7F3]'
+                                }`}
                               >
-                                Tandai Terakhir Dibaca
+                                {isMarkedEnd && <Check className="h-3.5 w-3.5" />}
+                                {isMarkedEnd ? `Terakhir Dibaca (${ayahRef})` : 'Tandai Terakhir Dibaca'}
                               </button>
                             </div>
                           </div>
@@ -1470,11 +1844,36 @@ export const QuranKhatamanView: React.FC<{
               ) : pageError ? (
                 <div className="py-12 text-center text-sm text-rose-700">{pageError}</div>
               ) : (
-                <div className="max-h-[580px] space-y-6 overflow-y-auto pr-2">
+                <div className="max-h-[580px] space-y-5 overflow-y-auto pr-2">
                   {pageAyahs.map((a, index) => {
                     const showSurahHeader =
                       index === 0 || pageAyahs[index - 1].surahNumber !== a.surahNumber;
                     const ayahRef = `${a.surahLatin} ${a.numberInSurah}`;
+                    const firstPageAyah = pageAyahs[0];
+                    const lastPageAyah = pageAyahs[pageAyahs.length - 1];
+                    const coversWholePageFromFirst = Boolean(
+                      firstPageAyah &&
+                        lastPageAyah &&
+                        a.surahNumber === lastPageAyah.surahNumber &&
+                        a.numberInSurah === lastPageAyah.numberInSurah &&
+                        mushafSession?.startSurah === firstPageAyah.surahNumber &&
+                        mushafSession?.startAyah === firstPageAyah.numberInSurah
+                    );
+                    const isMarkedStart = Boolean(
+                      mushafSession?.userMarked &&
+                        (mushafSession.startSurah
+                          ? mushafSession.startSurah === a.surahNumber &&
+                            mushafSession.startAyah === a.numberInSurah
+                          : mushafSession.startLabel === ayahRef)
+                    );
+                    const isMarkedEnd = Boolean(
+                      mushafSession?.userMarked &&
+                        (mushafSession.endSurah
+                          ? mushafSession.endSurah === a.surahNumber &&
+                            mushafSession.endAyah === a.numberInSurah
+                          : mushafSession.endLabel === ayahRef)
+                    );
+
                     return (
                       <div key={a.number} className="space-y-4">
                         {showSurahHeader && (
@@ -1488,9 +1887,27 @@ export const QuranKhatamanView: React.FC<{
                           </div>
                         )}
 
-                        <div className="border-b border-[#FDF2F5] pb-5">
+                        <div
+                          className={`transition-all ${
+                            isMarkedStart && isMarkedEnd
+                              ? 'rounded-2xl border-2 border-[#DB2777] bg-[#FCE7F3]/75 p-4 shadow-sm'
+                              : isMarkedStart
+                                ? 'rounded-2xl border-2 border-[#DB2777]/70 bg-[#FDF2F5] p-4 shadow-sm'
+                                : isMarkedEnd
+                                  ? 'rounded-2xl border-2 border-emerald-500/75 bg-emerald-50/75 p-4 shadow-sm'
+                                  : 'border-b border-[#FDF2F5] pb-5'
+                          }`}
+                        >
                           <div className="flex items-start justify-between gap-4">
-                            <span className="inline-flex h-8 min-w-[2rem] items-center justify-center rounded-lg bg-[#FCE7F3] px-2 font-mono-tabular text-xs font-bold text-[#BE185D]">
+                            <span
+                              className={`inline-flex h-8 min-w-[2rem] items-center justify-center rounded-lg px-2 font-mono-tabular text-xs font-bold ${
+                                isMarkedStart
+                                  ? 'bg-[#DB2777] text-white'
+                                  : isMarkedEnd
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-[#FCE7F3] text-[#BE185D]'
+                              }`}
+                            >
                               {a.numberInSurah}
                             </span>
                             <p className="font-arabic flex-1 text-right text-2xl text-[#1F2937]">
@@ -1500,20 +1917,69 @@ export const QuranKhatamanView: React.FC<{
                           <p className="mt-2.5 text-sm leading-relaxed text-[#4B5563]">
                             {a.translation}
                           </p>
-                          <div className="mt-2.5 flex flex-wrap gap-2">
+                          <div className="mt-3 flex flex-wrap gap-2">
                             <button
                               type="button"
-                              onClick={() => markAyahPosition('halaman', ayahRef, 'start', selectedPage)}
-                              className="rounded-lg border border-[#FBCFE8] bg-[#FDF2F5] px-2.5 py-1 text-[11px] font-medium text-[#6B7280] hover:text-[#BE185D] cursor-pointer"
+                              onClick={() =>
+                                markAyahPosition(
+                                  'halaman',
+                                  {
+                                    surahNum: a.surahNumber,
+                                    ayahNum: a.numberInSurah,
+                                    surahName: a.surahLatin,
+                                    page: selectedPage,
+                                    juz: a.juz,
+                                  },
+                                  'start',
+                                  {
+                                    surahNum: firstPageAyah.surahNumber,
+                                    ayahNum: firstPageAyah.numberInSurah,
+                                    surahName: firstPageAyah.surahLatin,
+                                    page: selectedPage,
+                                    juz: firstPageAyah.juz,
+                                  }
+                                )
+                              }
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition-colors cursor-pointer ${
+                                isMarkedStart
+                                  ? 'border-[#DB2777] bg-[#DB2777] font-bold text-white shadow-sm'
+                                  : 'border-[#FBCFE8] bg-[#FDF2F5] font-medium text-[#6B7280] hover:text-[#BE185D]'
+                              }`}
                             >
-                              Tandai Mulai ({ayahRef})
+                              {isMarkedStart && <Check className="h-3.5 w-3.5" />}
+                              {isMarkedStart ? `Mulai Ditandai (${ayahRef})` : `Tandai Mulai (${ayahRef})`}
                             </button>
                             <button
                               type="button"
-                              onClick={() => markAyahPosition('halaman', ayahRef, 'end', selectedPage)}
-                              className="rounded-lg border border-[#FBCFE8] bg-[#FCE7F3]/70 px-2.5 py-1 text-[11px] font-semibold text-[#BE185D] hover:bg-[#FCE7F3] cursor-pointer"
+                              onClick={() =>
+                                markAyahPosition(
+                                  'halaman',
+                                  {
+                                    surahNum: a.surahNumber,
+                                    ayahNum: a.numberInSurah,
+                                    surahName: a.surahLatin,
+                                    page: selectedPage,
+                                    juz: a.juz,
+                                  },
+                                  'end',
+                                  {
+                                    surahNum: firstPageAyah.surahNumber,
+                                    ayahNum: firstPageAyah.numberInSurah,
+                                    surahName: firstPageAyah.surahLatin,
+                                    page: selectedPage,
+                                    juz: firstPageAyah.juz,
+                                  },
+                                  coversWholePageFromFirst
+                                )
+                              }
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition-colors cursor-pointer ${
+                                isMarkedEnd
+                                  ? 'border-emerald-600 bg-emerald-600 font-bold text-white shadow-sm'
+                                  : 'border-[#FBCFE8] bg-[#FCE7F3]/70 font-semibold text-[#BE185D] hover:bg-[#FCE7F3]'
+                              }`}
                             >
-                              Tandai Terakhir Dibaca
+                              {isMarkedEnd && <Check className="h-3.5 w-3.5" />}
+                              {isMarkedEnd ? `Terakhir Dibaca (${ayahRef})` : 'Tandai Terakhir Dibaca'}
                             </button>
                           </div>
                         </div>

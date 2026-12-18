@@ -15,20 +15,28 @@ import {
   Droplets,
   Flame,
   HeartHandshake,
+  Lock,
+  MoonStar,
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   calculateLevel,
+  FastingType,
   formatDateKey,
   formatMushafRange,
+  getRamadanPeriodInfo,
   getTodayDateString,
   getYesterdayDateString,
   HaidDayStatus,
+  isMutabaahStreakValid,
   loadTodayMushafReading,
+  MUSHAF_UPDATED_EVENT,
+  MushafReadingSession,
   MutabaahEntry,
   PrayersChecklist,
+  RamadanFastingStatus,
   UserProfile,
 } from '../types';
 
@@ -132,8 +140,11 @@ export const MutabaahView: React.FC<{
   onOpenCalendar?: () => void;
 }> = ({ profile, todayEntry, history, onOpenMushaf, onOpenCalendar }) => {
   const todayStr = getTodayDateString();
-  const dayOfWeek = new Date().getDay(); // 1 = Monday, 4 = Thursday
+  const todayDate = new Date();
+  const dayOfWeek = todayDate.getDay(); // 1 = Monday, 4 = Thursday
   const isSeninKamis = dayOfWeek === 1 || dayOfWeek === 4;
+  const ramadanInfo = getRamadanPeriodInfo(todayDate);
+  const isRamadan = ramadanInfo.isRamadan;
 
   const [prayers, setPrayers] = useState<PrayersChecklist>({
     subuh: false,
@@ -142,15 +153,20 @@ export const MutabaahView: React.FC<{
     maghrib: false,
     isya: false,
   });
-  const [sunnahFasting, setSunnahFasting] = useState(false);
+  const [fastingType, setFastingType] = useState<FastingType>('none');
+  const [ramadanFastingStatus, setRamadanFastingStatus] = useState<RamadanFastingStatus>('none');
   const [istighfarCount, setIstighfarCount] = useState(0);
   const [tilawahPages, setTilawahPages] = useState(0);
+  const [tilawahAyat, setTilawahAyat] = useState(0);
   const [isHaid, setIsHaid] = useState(false);
   const [haidStatus, setHaidStatus] = useState<HaidDayStatus>('none');
   const [haidStartAt, setHaidStartAt] = useState('');
   const [haidSuciAt, setHaidSuciAt] = useState('');
   const [tilawahDetail, setTilawahDetail] = useState('');
   const [tilawahSource, setTilawahSource] = useState<'manual' | 'mushaf'>('manual');
+  const [syncedMushafSession, setSyncedMushafSession] = useState<MushafReadingSession | null>(() =>
+    loadTodayMushafReading(profile.uid)
+  );
   const [mushafDetectMsg, setMushafDetectMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -169,22 +185,85 @@ export const MutabaahView: React.FC<{
       !isHaid
   );
 
+  const applyMushafSession = (session: MushafReadingSession, showNotice: boolean) => {
+    const range = formatMushafRange(session);
+    if (range) setTilawahDetail(range);
+    setTilawahPages(session.pagesEstimated);
+    setTilawahAyat(session.ayahCount || 0);
+    setTilawahSource('mushaf');
+    setSyncedMushafSession(session);
+    if (showNotice) {
+      setMushafDetectMsg(
+        `Tersinkron real-time dari Mushaf: ${range || 'Bacaan tercatat'}. Klik Simpan Mutabaah Hari Ini untuk memperbarui catatan.`
+      );
+    }
+  };
+
   useEffect(() => {
+    const latestSession = loadTodayMushafReading(profile.uid);
     if (todayEntry) {
       setPrayers(todayEntry.prayers);
-      setSunnahFasting(todayEntry.sunnahFasting);
+      const resolvedFastingType: FastingType =
+        todayEntry.fastingType || (todayEntry.sunnahFasting ? 'sunnah' : 'none');
+      setFastingType(resolvedFastingType);
+      setRamadanFastingStatus(todayEntry.ramadanFastingStatus || 'none');
       setIstighfarCount(todayEntry.istighfarCount);
-      setTilawahPages(todayEntry.tilawahPages);
       const loadedStatus: HaidDayStatus =
         todayEntry.haidStatus || (todayEntry.isHaid ? 'active' : 'none');
       setHaidStatus(loadedStatus);
       setIsHaid(loadedStatus === 'active' || Boolean(todayEntry.isHaid));
       setHaidStartAt(todayEntry.haidStartAt || '');
       setHaidSuciAt(todayEntry.haidSuciAt || '');
-      setTilawahDetail(todayEntry.tilawahDetail || '');
-      setTilawahSource(todayEntry.tilawahSource === 'mushaf' ? 'mushaf' : 'manual');
+
+      const mushafMs = latestSession?.updatedAt ? Date.parse(latestSession.updatedAt) : 0;
+      const entryMs =
+        todayEntry.updatedAt && typeof todayEntry.updatedAt.toMillis === 'function'
+          ? todayEntry.updatedAt.toMillis()
+          : 0;
+
+      if (latestSession?.userMarked && mushafMs > entryMs) {
+        applyMushafSession(latestSession, true);
+      } else {
+        setTilawahPages(todayEntry.tilawahPages);
+        setTilawahAyat(todayEntry.tilawahAyat || 0);
+        setTilawahDetail(todayEntry.tilawahDetail || '');
+        setTilawahSource(todayEntry.tilawahSource === 'mushaf' ? 'mushaf' : 'manual');
+        if (latestSession && todayEntry.tilawahSource === 'mushaf') {
+          setSyncedMushafSession(latestSession);
+        }
+      }
+    } else if (latestSession) {
+      applyMushafSession(latestSession, false);
     }
-  }, [todayEntry]);
+  }, [todayEntry, profile.uid]);
+
+  useEffect(() => {
+    const handleMushafUpdate = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ uid?: string; session?: MushafReadingSession }>;
+      if (customEv.detail?.uid && customEv.detail.uid !== profile.uid) return;
+      const session = customEv.detail?.session || loadTodayMushafReading(profile.uid);
+      if (!session) return;
+      if (session.userMarked || !todayEntry) {
+        applyMushafSession(session, Boolean(session.userMarked));
+      }
+    };
+
+    const handleStorage = (ev: StorageEvent) => {
+      if (ev.key !== `halaqah_mushaf_reading_${profile.uid}`) return;
+      const session = loadTodayMushafReading(profile.uid);
+      if (!session) return;
+      if (session.userMarked || !todayEntry) {
+        applyMushafSession(session, Boolean(session.userMarked));
+      }
+    };
+
+    window.addEventListener(MUSHAF_UPDATED_EVENT, handleMushafUpdate);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(MUSHAF_UPDATED_EVENT, handleMushafUpdate);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [profile.uid, todayEntry]);
 
   const handleToggleHaid = (checked: boolean) => {
     setIsHaid(checked);
@@ -197,9 +276,15 @@ export const MutabaahView: React.FC<{
             : '';
         setHaidStartAt(inheritedStart || getDefaultDateTimeLocal());
       }
+      if (isRamadan && ramadanFastingStatus === 'none') {
+        setRamadanFastingStatus('uzur_haid');
+      }
     } else {
       setHaidStatus('none');
       setHaidSuciAt('');
+      if (isRamadan && ramadanFastingStatus === 'uzur_haid') {
+        setRamadanFastingStatus('none');
+      }
     }
   };
 
@@ -212,6 +297,9 @@ export const MutabaahView: React.FC<{
           ? latestPastEntry.haidStartAt || `${latestPastEntry.date}T00:00`
           : '';
       setHaidStartAt(inheritedStart || getDefaultDateTimeLocal());
+    }
+    if (isRamadan && ramadanFastingStatus === 'none') {
+      setRamadanFastingStatus('uzur_haid');
     }
   };
 
@@ -234,13 +322,14 @@ export const MutabaahView: React.FC<{
       if (session) {
         const range = formatMushafRange(session);
         if (range) setTilawahDetail(range);
-        if (session.pagesEstimated > 0) {
-          setTilawahPages((prev) => Math.max(prev, session.pagesEstimated));
-        }
+        setTilawahPages(session.pagesEstimated);
+        setTilawahAyat(session.ayahCount || 0);
+        setSyncedMushafSession(session);
         setMushafDetectMsg(
-          `Terdeteksi dari Mushaf hari ini: ${range || 'Bacaan tercatat'} (${session.pagesEstimated} hlm).`
+          `Terdeteksi dari Mushaf hari ini: ${range || 'Bacaan tercatat'}.`
         );
       } else {
+        setSyncedMushafSession(null);
         setMushafDetectMsg(
           'Belum ada bacaan Mushaf yang tercatat hari ini. Buka Mushaf Al-Qur’an untuk membaca lalu klik ulang Deteksi Otomatis.'
         );
@@ -262,12 +351,32 @@ export const MutabaahView: React.FC<{
     (item) => !prayerLockMap[item.key] && prayers[item.key]
   ).length;
   const hasAnyHaidToday = haidStatus === 'active' || (haidStatus === 'suci' && lockedPrayerCount > 0);
+  const effectiveRamadanStatus: RamadanFastingStatus = isRamadan ? ramadanFastingStatus : 'none';
+  const effectiveFastingType: FastingType = isRamadan ? 'none' : fastingType;
+  const effectiveSunnahFasting = effectiveFastingType === 'sunnah';
+
+  const fastingXp = isRamadan
+    ? effectiveRamadanStatus === 'puasa'
+      ? 25
+      : effectiveRamadanStatus === 'uzur_haid'
+        ? 15
+        : 0
+    : effectiveFastingType === 'sunnah' || effectiveFastingType === 'qadha'
+      ? 25
+      : 0;
+
+  const tilawahXp =
+    tilawahPages >= 1
+      ? Math.min(30, Math.round(tilawahPages * 2))
+      : tilawahAyat > 0
+        ? 1
+        : 0;
 
   const calculatedXp =
-    Math.max(hasAnyHaidToday ? 20 : 0, completedActivePrayers * 10) +
-    (sunnahFasting ? 25 : 0) +
+    Math.max(hasAnyHaidToday || effectiveRamadanStatus === 'uzur_haid' ? 20 : 0, completedActivePrayers * 10) +
+    fastingXp +
     (istighfarCount >= 100 ? 20 : 0) +
-    Math.min(30, tilawahPages * 2);
+    tilawahXp;
 
   const handleSave = async () => {
     setSaving(true);
@@ -291,6 +400,26 @@ export const MutabaahView: React.FC<{
       isya: prayerLockMap.isya ? false : prayers.isya,
     };
     const cleanTilawahDetail = tilawahDetail.trim().slice(0, 200);
+    const cleanTilawahPages = Math.max(0, Math.min(604, Number(tilawahPages) || 0));
+    const cleanTilawahAyat = Math.max(0, Math.min(6236, Math.round(Number(tilawahAyat) || 0)));
+
+    const hasStreakActivity =
+      completedActivePrayers > 0 ||
+      persistedIsHaid ||
+      haidStatus === 'suci' ||
+      effectiveRamadanStatus === 'puasa' ||
+      effectiveRamadanStatus === 'uzur_haid' ||
+      effectiveFastingType === 'sunnah' ||
+      effectiveFastingType === 'qadha' ||
+      istighfarCount > 0 ||
+      cleanTilawahPages > 0 ||
+      cleanTilawahAyat > 0;
+
+    if (!hasStreakActivity && !todayEntry) {
+      setSaving(false);
+      setNotice('Silakan isi minimal satu amalan ibadah, puasa, tilawah, atau status haid/uzur hari ini terlebih dahulu.');
+      return;
+    }
 
     try {
       const previousXpEarned = todayEntry?.xpEarned || 0;
@@ -300,9 +429,12 @@ export const MutabaahView: React.FC<{
         try {
           await updateDoc(doc(db, 'mutabaah', entryId), {
             prayers: effectivePrayers,
-            sunnahFasting,
+            sunnahFasting: effectiveSunnahFasting,
+            fastingType: effectiveFastingType,
+            ramadanFastingStatus: effectiveRamadanStatus,
             istighfarCount,
-            tilawahPages,
+            tilawahPages: cleanTilawahPages,
+            tilawahAyat: cleanTilawahAyat,
             isHaid: persistedIsHaid,
             haidStartAt: cleanHaidStartAt,
             haidStatus,
@@ -322,9 +454,12 @@ export const MutabaahView: React.FC<{
             uid: profile.uid,
             date: todayStr,
             prayers: effectivePrayers,
-            sunnahFasting,
+            sunnahFasting: effectiveSunnahFasting,
+            fastingType: effectiveFastingType,
+            ramadanFastingStatus: effectiveRamadanStatus,
             istighfarCount,
-            tilawahPages,
+            tilawahPages: cleanTilawahPages,
+            tilawahAyat: cleanTilawahAyat,
             isHaid: persistedIsHaid,
             haidStartAt: cleanHaidStartAt,
             haidStatus,
@@ -340,16 +475,14 @@ export const MutabaahView: React.FC<{
         }
       }
 
-      // Compute streak update if first save today (streak is preserved during Haid or Suci transition)
+      // Compute consistent streak update (including Uzur Syar'i/Haid, Puasa Wajib Ramadan, Qadha, Sunnah)
       const yesterdayStr = getYesterdayDateString();
       let nextStreak = profile.currentStreak;
-      if (profile.lastMutabaahDate !== todayStr) {
+      if (profile.lastMutabaahDate !== todayStr && hasStreakActivity) {
+        const hasUzurProtection =
+          persistedIsHaid || haidStatus === 'suci' || effectiveRamadanStatus === 'uzur_haid';
         const haidCoversGap = (() => {
-          if (
-            (!persistedIsHaid && haidStatus !== 'suci') ||
-            profile.currentStreak <= 0 ||
-            !profile.lastMutabaahDate
-          ) {
+          if (!hasUzurProtection || profile.currentStreak <= 0 || !profile.lastMutabaahDate) {
             return false;
           }
           const startDay = (cleanHaidStartAt || `${todayStr}T00:00`).slice(0, 10);
@@ -360,8 +493,12 @@ export const MutabaahView: React.FC<{
           return startDay <= formatDateKey(nextExpected);
         })();
 
+        const yesterdayHistoryValid = history.some(
+          (h) => h.date === yesterdayStr && isMutabaahStreakValid(h)
+        );
+
         nextStreak =
-          profile.lastMutabaahDate === yesterdayStr || haidCoversGap
+          profile.lastMutabaahDate === yesterdayStr || yesterdayHistoryValid || haidCoversGap
             ? profile.currentStreak + 1
             : 1;
       }
@@ -383,7 +520,7 @@ export const MutabaahView: React.FC<{
           level: nextLevel,
           currentStreak: nextStreak,
           bestStreak: nextBest,
-          lastMutabaahDate: todayStr,
+          lastMutabaahDate: hasStreakActivity ? todayStr : profile.lastMutabaahDate,
           badges: newBadges,
           lastActiveAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -391,6 +528,17 @@ export const MutabaahView: React.FC<{
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}`);
       }
+
+      const puasaLogSummary =
+        effectiveRamadanStatus === 'puasa'
+          ? 'Puasa Wajib Ramadhan'
+          : effectiveRamadanStatus === 'uzur_haid'
+            ? 'Uzur Syar’i Ramadhan'
+            : effectiveFastingType === 'qadha'
+              ? 'Puasa Ganti (Qadha)'
+              : effectiveFastingType === 'sunnah'
+                ? 'Puasa Sunnah'
+                : '';
 
       try {
         await addDoc(collection(db, 'activityLogs'), {
@@ -403,7 +551,7 @@ export const MutabaahView: React.FC<{
               ? `Mutabaah ${todayStr}: Sudah Suci (${completedActivePrayers}/${activePrayerCount} sholat), ${istighfarCount} istighfar`
               : persistedIsHaid
                 ? `Mutabaah ${todayStr}: Sedang Haid (${completedActivePrayers}/${activePrayerCount} sholat sebelum haid), ${istighfarCount} istighfar`
-                : `Mutabaah ${todayStr}: ${completedActivePrayers}/5 sholat, ${istighfarCount} istighfar`,
+                : `Mutabaah ${todayStr}: ${completedActivePrayers}/5 sholat${puasaLogSummary ? `, ${puasaLogSummary}` : ''}, ${istighfarCount} istighfar`,
           createdAt: serverTimestamp(),
         });
       } catch {
@@ -413,11 +561,11 @@ export const MutabaahView: React.FC<{
       setNotice(
         haidStatus === 'suci'
           ? `Status Sudah Suci & mutabaah tersimpan! Sholat setelah jam suci aktif kembali dan streak ${nextStreak} hari terjaga.`
-          : persistedIsHaid
-            ? `Catatan haid & mutabaah tersimpan! Sholat sebelum jam mulai haid tetap tercatat (${completedActivePrayers}/${activePrayerCount}), tanggal ${todayStr} masuk Kalender Haid, dan streak ${nextStreak} hari tetap terjaga.`
+          : persistedIsHaid || effectiveRamadanStatus === 'uzur_haid'
+            ? `Catatan Uzur Syar’i / Haid & mutabaah tersimpan! Streak ${nextStreak} hari tetap terjaga tanpa terputus.`
             : deltaXp > 0
               ? `Mutabaah tersimpan! Anda memperoleh +${deltaXp} XP dan menjaga streak ${nextStreak} hari.`
-              : 'Pembaruan mutabaah hari ini berhasil disimpan.'
+              : `Pembaruan mutabaah hari ini berhasil disimpan (streak ${nextStreak} hari).`
       );
     } finally {
       setSaving(false);
@@ -630,35 +778,151 @@ export const MutabaahView: React.FC<{
               </div>
             </div>
 
-            {/* Puasa Sunnah Senin-Kamis */}
+            {/* Puasa Wajib (Ramadhan) - Otomatis Aktif Hanya di Bulan Ramadhan */}
             <div
-              className={`rounded-2xl border p-5 ${
-                isSeninKamis
-                  ? 'border-[#DB2777] bg-[#FCE7F3]/75'
-                  : 'border-[#FBCFE8] bg-[#FDF2F5]/60'
+              className={`rounded-2xl border p-5 space-y-3.5 ${
+                isRamadan
+                  ? 'border-[#DB2777] bg-[#FCE7F3]/80'
+                  : 'border-gray-200 bg-gray-50/80'
               }`}
             >
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-bold text-[#1F2937]">
-                    Puasa Sunnah Senin-Kamis
-                  </p>
-                  <p className="mt-0.5 text-xs text-[#6B7280]">
-                    {isSeninKamis
-                      ? 'Hari ini adalah hari Senin/Kamis! Raih +25 XP ekstra.'
-                      : 'Opsional / catat bila sedang menunaikan puasa sunnah.'}
-                  </p>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5">
+                  <div
+                    className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
+                      isRamadan
+                        ? 'bg-[#DB2777] text-white'
+                        : 'bg-gray-200 text-gray-500'
+                    }`}
+                  >
+                    {isRamadan ? <MoonStar className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-[#1F2937]">
+                      Puasa Wajib (Ramadhan)
+                    </p>
+                    <p className="mt-0.5 text-xs text-[#6B7280]">
+                      {isRamadan
+                        ? `Aktif · ${ramadanInfo.hijri.formatted} (Kalender Hijriah / Kemenag RI)`
+                        : `Terkunci otomatis di luar bulan Ramadhan (${ramadanInfo.hijri.formatted})`}
+                    </p>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setSunnahFasting(!sunnahFasting)}
-                  className={`min-h-[42px] rounded-xl px-4 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                    sunnahFasting
-                      ? 'bg-[#DB2777] text-white'
-                      : 'border border-[#FBCFE8] bg-white text-[#BE185D]'
+
+                <span
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                    isRamadan
+                      ? 'bg-emerald-600 text-white'
+                      : 'border border-gray-300 bg-white text-gray-600'
                   }`}
                 >
-                  {sunnahFasting ? 'Berpuasa ✓' : 'Tandai Puasa'}
+                  {isRamadan ? 'Ramadhan Aktif' : 'Terkunci'}
+                </span>
+              </div>
+
+              {isRamadan ? (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRamadanFastingStatus((prev) => (prev === 'puasa' ? 'none' : 'puasa'))
+                    }
+                    className={`min-h-[42px] rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                      ramadanFastingStatus === 'puasa'
+                        ? 'border-[#DB2777] bg-[#DB2777] text-white shadow-sm'
+                        : 'border-[#FBCFE8] bg-white text-[#BE185D] hover:bg-[#FDF2F5]'
+                    }`}
+                  >
+                    {ramadanFastingStatus === 'puasa'
+                      ? 'Berpuasa Wajib ✓ (+25 XP)'
+                      : 'Tandai Puasa Wajib'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRamadanFastingStatus((prev) =>
+                        prev === 'uzur_haid' ? 'none' : 'uzur_haid'
+                      )
+                    }
+                    className={`min-h-[42px] rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                      ramadanFastingStatus === 'uzur_haid'
+                        ? 'border-amber-600 bg-amber-600 text-white shadow-sm'
+                        : 'border-[#FBCFE8] bg-white text-[#9D174D] hover:bg-[#FDF2F5]'
+                    }`}
+                  >
+                    {ramadanFastingStatus === 'uzur_haid'
+                      ? 'Uzur Syar’i / Haid ✓ (Streak Aman)'
+                      : 'Uzur Syar’i / Haid'}
+                  </button>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-gray-200 bg-white/90 px-3.5 py-2.5 text-xs text-[#6B7280]">
+                  Jadwal Ramadhan {ramadanInfo.targetHijriYear} H:{' '}
+                  <strong className="text-[#1F2937]">
+                    {ramadanInfo.startLabelId} – {ramadanInfo.endLabelId}
+                  </strong>{' '}
+                  (otomatis terbuka setiap masuk bulan Ramadhan).
+                </div>
+              )}
+            </div>
+
+            {/* Puasa Sunnah & Puasa Ganti (Qadha) di Luar Ramadhan */}
+            <div
+              className={`rounded-2xl border p-5 space-y-3.5 ${
+                isRamadan
+                  ? 'border-gray-200 bg-gray-50/70 opacity-75'
+                  : isSeninKamis || fastingType !== 'none'
+                    ? 'border-[#DB2777] bg-[#FCE7F3]/75'
+                    : 'border-[#FBCFE8] bg-[#FDF2F5]/60'
+              }`}
+            >
+              <div>
+                <p className="text-sm font-bold text-[#1F2937]">
+                  Puasa Sunnah &amp; Puasa Ganti (Qadha)
+                </p>
+                <p className="mt-0.5 text-xs text-[#6B7280]">
+                  {isRamadan
+                    ? 'Nonaktif saat bulan Ramadhan — gunakan bagian Puasa Wajib (Ramadhan) di atas.'
+                    : isSeninKamis
+                      ? 'Hari ini Senin/Kamis! Pilih Puasa Sunnah atau Puasa Ganti (Qadha) sesuai niat Anda (+25 XP).'
+                      : 'Pilih manual jenis puasa hari ini: Puasa Sunnah atau Puasa Ganti (Qadha) (+25 XP).'}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={isRamadan}
+                  onClick={() =>
+                    setFastingType((prev) => (prev === 'sunnah' ? 'none' : 'sunnah'))
+                  }
+                  className={`min-h-[42px] rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                    isRamadan
+                      ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                      : fastingType === 'sunnah'
+                        ? 'border-[#DB2777] bg-[#DB2777] text-white shadow-sm cursor-pointer'
+                        : 'border-[#FBCFE8] bg-white text-[#BE185D] hover:bg-[#FDF2F5] cursor-pointer'
+                  }`}
+                >
+                  {fastingType === 'sunnah' ? 'Puasa Sunnah ✓ (+25 XP)' : 'Puasa Sunnah'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isRamadan}
+                  onClick={() =>
+                    setFastingType((prev) => (prev === 'qadha' ? 'none' : 'qadha'))
+                  }
+                  className={`min-h-[42px] rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                    isRamadan
+                      ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                      : fastingType === 'qadha'
+                        ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm cursor-pointer'
+                        : 'border-[#FBCFE8] bg-white text-[#1F2937] hover:bg-[#FDF2F5] cursor-pointer'
+                  }`}
+                >
+                  {fastingType === 'qadha'
+                    ? 'Puasa Ganti (Qadha) ✓ (+25 XP)'
+                    : 'Puasa Ganti (Qadha)'}
                 </button>
               </div>
             </div>
@@ -815,9 +1079,52 @@ export const MutabaahView: React.FC<{
                 </div>
               )}
 
+              {tilawahSource === 'mushaf' && syncedMushafSession && (syncedMushafSession.ayahCount || 0) > 0 && (() => {
+                const statCards = [
+                  (syncedMushafSession.ayahCount || tilawahAyat) >= 1
+                    ? { label: 'Ayat', value: syncedMushafSession.ayahCount || tilawahAyat }
+                    : null,
+                  !syncedMushafSession.isLessThanOnePage &&
+                  (syncedMushafSession.pageSpan ?? syncedMushafSession.pagesEstimated) >= 1
+                    ? {
+                        label: 'Halaman',
+                        value: syncedMushafSession.pageSpan ?? syncedMushafSession.pagesEstimated,
+                      }
+                    : null,
+                  (syncedMushafSession.surahCount || 0) >= 1
+                    ? { label: 'Surat', value: syncedMushafSession.surahCount || 0 }
+                    : null,
+                  (syncedMushafSession.juzCount || 0) >= 1
+                    ? { label: 'Juz', value: syncedMushafSession.juzCount || 0 }
+                    : null,
+                ].filter((item): item is { label: string; value: number } => item !== null);
+
+                if (statCards.length === 0) return null;
+                return (
+                  <div className="rounded-xl border border-[#FBCFE8] bg-white p-3">
+                    <p className="text-[11px] font-bold text-[#9D174D]">
+                      Kalkulasi Standar Mushaf Madinah (604 Halaman · 30 Juz)
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-1.5 text-center">
+                      {statCards.map((stat) => (
+                        <div
+                          key={stat.label}
+                          className="min-w-[72px] flex-1 rounded-lg bg-[#FDF2F5] px-2.5 py-1.5"
+                        >
+                          <p className="font-mono-tabular text-sm font-extrabold text-[#BE185D]">
+                            {stat.value}
+                          </p>
+                          <p className="text-[10px] font-semibold text-[#6B7280]">{stat.label}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div>
                 <label className="block text-xs font-semibold text-[#1F2937]">
-                  Detail Bacaan (Surat &amp; Ayat)
+                  Detail Bacaan (Surat, Ayat &amp; Ringkasan)
                 </label>
                 <input
                   type="text"
@@ -827,23 +1134,44 @@ export const MutabaahView: React.FC<{
                     setTilawahDetail(e.target.value);
                     if (tilawahSource === 'mushaf') setTilawahSource('manual');
                   }}
-                  placeholder="Contoh: Al-Fatihah 1 – Al-Baqarah 50"
+                  placeholder="Contoh: Al-Fatihah 1–7 (7 ayat • 1 halaman • 1 surat)"
                   className="mt-1.5 h-11 w-full rounded-xl border border-[#FBCFE8] bg-white px-3.5 text-sm text-[#1F2937] outline-none focus:border-[#DB2777]"
                 />
               </div>
 
-              <div className="flex items-center gap-3">
-                <input
-                  type="number"
-                  min={0}
-                  max={604}
-                  value={tilawahPages}
-                  onChange={(e) =>
-                    setTilawahPages(Math.max(0, Math.min(604, Number(e.target.value) || 0)))
-                  }
-                  className="h-11 w-28 rounded-xl border border-[#FBCFE8] bg-white px-3.5 font-mono-tabular text-sm font-bold text-[#1F2937] outline-none focus:border-[#DB2777]"
-                />
-                <span className="text-xs font-medium text-[#6B7280]">halaman dibaca</span>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold text-[#1F2937]">
+                    Halaman dibaca
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={604}
+                    step={0.5}
+                    value={tilawahPages}
+                    onChange={(e) =>
+                      setTilawahPages(Math.max(0, Math.min(604, Number(e.target.value) || 0)))
+                    }
+                    className="mt-1 h-11 w-full rounded-xl border border-[#FBCFE8] bg-white px-3.5 font-mono-tabular text-sm font-bold text-[#1F2937] outline-none focus:border-[#DB2777]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#1F2937]">
+                    Ayat dibaca
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={6236}
+                    step={1}
+                    value={tilawahAyat}
+                    onChange={(e) =>
+                      setTilawahAyat(Math.max(0, Math.min(6236, Math.round(Number(e.target.value) || 0))))
+                    }
+                    className="mt-1 h-11 w-full rounded-xl border border-[#FBCFE8] bg-white px-3.5 font-mono-tabular text-sm font-bold text-[#1F2937] outline-none focus:border-[#DB2777]"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -886,7 +1214,7 @@ export const MutabaahView: React.FC<{
                 <tr className="border-b border-[#FCE7F3] text-xs text-[#6B7280]">
                   <th className="py-2.5 pr-4 font-semibold">Tanggal</th>
                   <th className="py-2.5 pr-4 font-semibold">Sholat / Status</th>
-                  <th className="py-2.5 pr-4 font-semibold">Puasa Sunnah</th>
+                  <th className="py-2.5 pr-4 font-semibold">Status Puasa</th>
                   <th className="py-2.5 pr-4 font-semibold">Istighfar</th>
                   <th className="py-2.5 pr-4 font-semibold">Tilawah</th>
                   <th className="py-2.5 font-semibold text-right">XP</th>
@@ -895,6 +1223,16 @@ export const MutabaahView: React.FC<{
               <tbody className="divide-y divide-[#FDF2F5]">
                 {history.map((item) => {
                   const pCount = Object.values(item.prayers).filter(Boolean).length;
+                  const fastingLabel =
+                    item.ramadanFastingStatus === 'puasa'
+                      ? 'Puasa Wajib (Ramadhan)'
+                      : item.ramadanFastingStatus === 'uzur_haid'
+                        ? 'Uzur Syar’i (Haid)'
+                        : item.fastingType === 'qadha'
+                          ? 'Puasa Ganti (Qadha)'
+                          : item.fastingType === 'sunnah' || item.sunnahFasting
+                            ? 'Puasa Sunnah'
+                            : 'Tidak';
                   return (
                     <tr key={item.id} className="hover:bg-[#FDF2F5]/60">
                       <td className="py-3 pr-4 font-mono-tabular font-medium text-[#1F2937]">
@@ -913,10 +1251,19 @@ export const MutabaahView: React.FC<{
                           `${pCount}/5`
                         )}
                       </td>
-                      <td className="py-3 pr-4">{item.sunnahFasting ? 'Ya' : 'Tidak'}</td>
+                      <td className="py-3 pr-4 text-xs font-medium text-[#1F2937]">{fastingLabel}</td>
                       <td className="py-3 pr-4 tabular-nums">{item.istighfarCount}x</td>
                       <td className="py-3 pr-4">
-                        <span className="tabular-nums">{item.tilawahPages} hlm</span>
+                        <span className="tabular-nums">
+                          {[
+                            typeof item.tilawahAyat === 'number' && item.tilawahAyat > 0
+                              ? `${item.tilawahAyat} ayat`
+                              : null,
+                            item.tilawahPages >= 1 ? `${item.tilawahPages} halaman` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' • ') || '—'}
+                        </span>
                         {item.tilawahDetail && (
                           <span className="block text-xs text-[#6B7280]">
                             {item.tilawahDetail}

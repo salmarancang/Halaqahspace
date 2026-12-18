@@ -1,4 +1,5 @@
 import type { Timestamp } from 'firebase/firestore';
+import { calculateMadinahReadingStats } from './utils/quranMadinah';
 
 export type UserRole = 'admin' | 'mentee';
 
@@ -45,6 +46,7 @@ export interface MeetingSettings {
 }
 
 export type AttendanceStatus = 'hadir' | 'online' | 'izin' | 'sakit' | 'alpha';
+export type AttendanceApprovalStatus = 'pending' | 'approved' | 'rejected';
 
 export interface AttendanceRecord {
   id: string;
@@ -53,12 +55,25 @@ export interface AttendanceRecord {
   sessionDate: string;
   mode: 'offline' | 'online' | 'admin_manual';
   status: AttendanceStatus;
+  approvalStatus?: AttendanceApprovalStatus;
   distanceMeters: number;
   latitude: number;
   longitude: number;
   photoDataUrl: string;
   notes: string;
   createdAt: Timestamp | null;
+}
+
+export interface AttendanceSession {
+  id: string;
+  sessionDate: string;
+  title: string;
+  mode: MeetingMode;
+  waktuMulaiPresensi: Timestamp | null;
+  startedByUid: string;
+  startedByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
 }
 
 export interface PrayersChecklist {
@@ -70,6 +85,8 @@ export interface PrayersChecklist {
 }
 
 export type HaidDayStatus = 'none' | 'active' | 'suci';
+export type FastingType = 'none' | 'sunnah' | 'qadha';
+export type RamadanFastingStatus = 'none' | 'puasa' | 'uzur_haid';
 
 export interface MutabaahEntry {
   id: string;
@@ -77,8 +94,11 @@ export interface MutabaahEntry {
   date: string;
   prayers: PrayersChecklist;
   sunnahFasting: boolean;
+  fastingType?: FastingType;
+  ramadanFastingStatus?: RamadanFastingStatus;
   istighfarCount: number;
   tilawahPages: number;
+  tilawahAyat?: number;
   isHaid?: boolean;
   haidStartAt?: string;
   haidStatus?: HaidDayStatus;
@@ -227,8 +247,30 @@ export interface ActivityLog {
 export const SUPER_ADMIN_EMAIL = '0110324031@student.nurulfikri.ac.id';
 export const SUPER_ADMIN_EMAILS = [
   '0110324031@student.nurulfikri.ac.id',
+  'salmakarimah14@gmail.com',
 ];
 export const SYNTHETIC_DOMAIN = 'halaqahspace.app';
+
+export const ATTENDANCE_PRESENT_WINDOW_MS = 3 * 60 * 60 * 1000;
+export const ATTENDANCE_CLAIM_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export function formatWibTime(ms: number): string {
+  const str = new Date(ms).toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Jakarta',
+  });
+  return `${str.replace(':', '.')} WIB`;
+}
+
+export function formatCountdownHMS(remainingMs: number): string {
+  const safe = Math.max(0, Math.floor(remainingMs / 1000));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 export const MAX_TASK_FILE_BYTES = 25 * 1024 * 1024;
 
@@ -347,15 +389,110 @@ export function isYaumulBidhDay(hijriDay: number): boolean {
   return hijriDay === 13 || hijriDay === 14 || hijriDay === 15;
 }
 
+export function isRamadanDate(date: Date = new Date()): boolean {
+  return getHijriInfo(date).monthNumber === 9;
+}
+
+export interface RamadanPeriodInfo {
+  isRamadan: boolean;
+  hijri: HijriDateInfo;
+  targetHijriYear: number;
+  startDateStr: string;
+  endDateStr: string;
+  startLabelId: string;
+  endLabelId: string;
+}
+
+export function getRamadanPeriodInfo(baseDate: Date = new Date()): RamadanPeriodInfo {
+  const safeBase = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate(), 12, 0, 0);
+  const hijri = getHijriInfo(safeBase);
+  const isRamadan = hijri.monthNumber === 9;
+  const targetHijriYear = hijri.monthNumber <= 9 ? hijri.year : hijri.year + 1;
+
+  // Dynamically locate the Gregorian start & end dates of targetHijriYear's Ramadhan (month 9)
+  let startD: Date | null = null;
+  let endD: Date | null = null;
+
+  for (let offset = -45; offset <= 390; offset += 1) {
+    const d = new Date(safeBase.getFullYear(), safeBase.getMonth(), safeBase.getDate() + offset, 12, 0, 0);
+    const info = getHijriInfo(d);
+    if (info.year === targetHijriYear && info.monthNumber === 9) {
+      if (!startD) startD = d;
+      endD = d;
+    } else if (startD && endD) {
+      break;
+    }
+  }
+
+  const fmtId = (d: Date) =>
+    d.toLocaleDateString('id-ID', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    });
+
+  const resolvedStart = startD || safeBase;
+  const resolvedEnd = endD || resolvedStart;
+
+  return {
+    isRamadan,
+    hijri,
+    targetHijriYear,
+    startDateStr: formatDateKey(resolvedStart),
+    endDateStr: formatDateKey(resolvedEnd),
+    startLabelId: fmtId(resolvedStart),
+    endLabelId: fmtId(resolvedEnd),
+  };
+}
+
+export function isMutabaahStreakValid(entry: MutabaahEntry): boolean {
+  const anyPrayer = Object.values(entry.prayers || {}).some(Boolean);
+  const hasHaidUzur =
+    Boolean(entry.isHaid) || entry.haidStatus === 'active' || entry.haidStatus === 'suci';
+  const hasRamadanFasting =
+    entry.ramadanFastingStatus === 'puasa' || entry.ramadanFastingStatus === 'uzur_haid';
+  const hasSunnahOrQadha =
+    entry.fastingType === 'sunnah' ||
+    entry.fastingType === 'qadha' ||
+    Boolean(entry.sunnahFasting);
+  return (
+    anyPrayer ||
+    hasHaidUzur ||
+    hasRamadanFasting ||
+    hasSunnahOrQadha ||
+    (entry.istighfarCount || 0) > 0 ||
+    (entry.tilawahPages || 0) > 0 ||
+    (entry.tilawahAyat || 0) > 0
+  );
+}
+
 export interface MushafReadingSession {
   date: string;
   mode: 'surat' | 'juz' | 'halaman';
   startLabel: string;
   endLabel: string;
+  startSurah?: number;
+  startAyah?: number;
+  startPage?: number;
+  startJuz?: number;
+  endSurah?: number;
+  endAyah?: number;
+  endPage?: number;
+  endJuz?: number;
+  surahCount?: number;
+  ayahCount?: number;
+  pageSpan?: number;
+  juzCount?: number;
+  isLessThanOnePage?: boolean;
+  detailBadge?: string;
+  summaryText?: string;
+  userMarked?: boolean;
   pagesEstimated: number;
   pagesVisited: number[];
   updatedAt: string;
 }
+
+export const MUSHAF_UPDATED_EVENT = 'halaqah:mushaf-updated';
 
 export function saveMushafReading(
   uid: string,
@@ -363,9 +500,22 @@ export function saveMushafReading(
     mode: 'surat' | 'juz' | 'halaman';
     startLabel: string;
     endLabel?: string;
+    startSurah?: number;
+    startAyah?: number;
+    startPage?: number;
+    startJuz?: number;
+    startSurahName?: string;
+    endSurah?: number;
+    endAyah?: number;
+    endPage?: number;
+    endJuz?: number;
+    endSurahName?: string;
     pageNumber?: number;
     pagesEstimated?: number;
+    isFullPageSelection?: boolean;
     resetStart?: boolean;
+    userMarked?: boolean;
+    isAutoLoad?: boolean;
   }
 ): MushafReadingSession {
   const today = getTodayDateString();
@@ -384,26 +534,137 @@ export function saveMushafReading(
     existing = null;
   }
 
-  const visitedSet = new Set<number>(existing?.pagesVisited || []);
+  // If user already manually marked a reading range today, mere navigation (auto-load) preserves it
+  if (params.isAutoLoad && existing?.userMarked) {
+    return existing;
+  }
+
+  const isReset = Boolean(params.resetStart) || Boolean(params.isAutoLoad);
+  const visitedSet = new Set<number>(
+    isReset
+      ? []
+      : existing?.mode === params.mode
+        ? existing.pagesVisited || []
+        : []
+  );
   if (typeof params.pageNumber === 'number' && params.pageNumber >= 1 && params.pageNumber <= 604) {
     visitedSet.add(params.pageNumber);
   }
   const pagesVisited = Array.from(visitedSet).sort((a, b) => a - b);
 
-  const startLabel =
-    !existing || params.resetStart ? params.startLabel : existing.startLabel || params.startLabel;
-  const endLabel = params.endLabel || params.startLabel;
-  const pagesEstimated = Math.max(
-    existing?.pagesEstimated || 0,
-    pagesVisited.length,
-    params.pagesEstimated ?? 1
-  );
+  const startSurah =
+    !existing || isReset
+      ? params.startSurah
+      : existing.startSurah ?? params.startSurah;
+  const startAyah =
+    !existing || isReset
+      ? params.startAyah
+      : existing.startAyah ?? params.startAyah;
+  const startPage =
+    !existing || isReset
+      ? params.startPage ?? params.pageNumber
+      : existing.startPage ?? params.startPage ?? params.pageNumber;
+  const startJuz =
+    !existing || isReset
+      ? params.startJuz
+      : existing.startJuz ?? params.startJuz;
+
+  const endSurah =
+    params.endSurah ?? (!existing || isReset ? startSurah : existing.endSurah ?? startSurah);
+  const endAyah =
+    params.endAyah ?? (!existing || isReset ? startAyah : existing.endAyah ?? startAyah);
+  const endPage =
+    params.endPage ?? params.pageNumber ?? (!existing || isReset ? startPage : existing.endPage ?? startPage);
+  const endJuz =
+    params.endJuz ?? (!existing || isReset ? startJuz : existing.endJuz ?? startJuz);
+
+  let startLabel =
+    !existing || isReset
+      ? params.startLabel
+      : existing.startLabel || params.startLabel;
+  let endLabel = params.endLabel || params.startLabel;
+
+  let surahCount: number | undefined;
+  let ayahCount: number | undefined;
+  let pageSpan: number | undefined;
+  let juzCount: number | undefined;
+  let isLessThanOnePage: boolean | undefined;
+  let detailBadge: string | undefined;
+  let summaryText: string | undefined;
+  let pagesEstimated: number;
+
+  if (
+    typeof startSurah === 'number' &&
+    typeof startAyah === 'number' &&
+    typeof endSurah === 'number' &&
+    typeof endAyah === 'number'
+  ) {
+    const stats = calculateMadinahReadingStats({
+      startSurah,
+      startAyah,
+      endSurah,
+      endAyah,
+      startPage,
+      endPage,
+      startJuz,
+      endJuz,
+      startSurahName: params.startSurahName,
+      endSurahName: params.endSurahName,
+      isFullPageSelection: params.isFullPageSelection,
+    });
+    surahCount = stats.surahCount;
+    ayahCount = stats.ayahCount;
+    pageSpan = stats.pageSpan;
+    juzCount = stats.juzCount;
+    isLessThanOnePage = stats.isLessThanOnePage;
+    pagesEstimated = stats.mutabaahPages;
+    detailBadge = stats.detailBadge;
+    summaryText = stats.summaryText;
+    // Keep clean normalized label when calculated
+    if (stats.rangeLabel) {
+      if (stats.startSurah === stats.endSurah) {
+        startLabel = `${params.startSurahName || stats.rangeLabel.split(' ')[0]} ${stats.startAyah}`;
+        endLabel = `${params.endSurahName || stats.rangeLabel.split(' ')[0]} ${stats.endAyah}`;
+      }
+    }
+  } else if (
+    typeof startPage === 'number' &&
+    startPage >= 1 &&
+    startPage <= 604 &&
+    typeof endPage === 'number' &&
+    endPage >= 1 &&
+    endPage <= 604
+  ) {
+    pagesEstimated = Math.max(1, Math.abs(endPage - startPage) + 1);
+  } else if (typeof params.pagesEstimated === 'number' && params.pagesEstimated >= 0.5) {
+    pagesEstimated = params.pagesEstimated;
+  } else if (pagesVisited.length > 0) {
+    pagesEstimated = pagesVisited.length;
+  } else {
+    pagesEstimated = 1;
+  }
 
   const next: MushafReadingSession = {
     date: today,
     mode: params.mode,
     startLabel,
     endLabel,
+    startSurah,
+    startAyah,
+    startPage,
+    startJuz,
+    endSurah,
+    endAyah,
+    endPage,
+    endJuz,
+    surahCount,
+    ayahCount,
+    pageSpan,
+    juzCount,
+    isLessThanOnePage,
+    detailBadge,
+    summaryText,
+    userMarked: params.userMarked ?? (isReset ? false : existing?.userMarked ?? false),
     pagesEstimated,
     pagesVisited,
     updatedAt: new Date().toISOString(),
@@ -411,6 +672,9 @@ export function saveMushafReading(
 
   try {
     localStorage.setItem(key, JSON.stringify(next));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(MUSHAF_UPDATED_EVENT, { detail: { uid, session: next } }));
+    }
   } catch {
     // ignore storage quota error
   }
@@ -425,6 +689,37 @@ export function loadTodayMushafReading(uid: string): MushafReadingSession | null
     if (!raw) return null;
     const parsed = JSON.parse(raw) as MushafReadingSession;
     if (!parsed || parsed.date !== today) return null;
+
+    if (
+      typeof parsed.startSurah === 'number' &&
+      typeof parsed.startAyah === 'number' &&
+      typeof parsed.endSurah === 'number' &&
+      typeof parsed.endAyah === 'number'
+    ) {
+      const stats = calculateMadinahReadingStats({
+        startSurah: parsed.startSurah,
+        startAyah: parsed.startAyah,
+        endSurah: parsed.endSurah,
+        endAyah: parsed.endAyah,
+        startPage: parsed.startPage,
+        endPage: parsed.endPage,
+        startJuz: parsed.startJuz,
+        endJuz: parsed.endJuz,
+        isFullPageSelection: parsed.isLessThanOnePage === false && parsed.mode === 'halaman',
+      });
+      return {
+        ...parsed,
+        surahCount: stats.surahCount,
+        ayahCount: stats.ayahCount,
+        pageSpan: stats.pageSpan,
+        juzCount: stats.juzCount,
+        isLessThanOnePage: stats.isLessThanOnePage,
+        pagesEstimated: stats.mutabaahPages,
+        detailBadge: stats.detailBadge,
+        summaryText: stats.summaryText,
+      };
+    }
+
     return parsed;
   } catch {
     return null;
@@ -432,6 +727,7 @@ export function loadTodayMushafReading(uid: string): MushafReadingSession | null
 }
 
 export function formatMushafRange(session: MushafReadingSession): string {
+  if (session.summaryText) return session.summaryText;
   if (!session.startLabel) return session.endLabel || '';
   if (!session.endLabel || session.startLabel === session.endLabel) {
     return session.startLabel;

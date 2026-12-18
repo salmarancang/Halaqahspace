@@ -39,7 +39,9 @@ export const DashboardHome: React.FC<{
     (acc, item) => {
       if (item.status === 'hadir') acc.hadir += 1;
       else if (item.status === 'online') acc.online += 1;
-      else if (item.status === 'izin') acc.izin += 1;
+      else if ((item.status === 'izin' || item.status === 'sakit') && item.approvalStatus === 'rejected') {
+        acc.alpha += 1;
+      } else if (item.status === 'izin') acc.izin += 1;
       else if (item.status === 'sakit') acc.sakit += 1;
       else acc.alpha += 1;
       return acc;
@@ -88,7 +90,17 @@ export const DashboardHome: React.FC<{
     {
       id: 'mutabaah',
       title: 'Mutabaah Harian',
-      subtitle: `${todayPrayersDone}/5 sholat · ${todayMutabaah?.istighfarCount ?? 0} istighfar hari ini`,
+      subtitle: `${todayPrayersDone}/5 sholat · ${todayMutabaah?.istighfarCount ?? 0} istighfar${
+        todayMutabaah?.ramadanFastingStatus === 'puasa'
+          ? ' · Puasa Wajib'
+          : todayMutabaah?.ramadanFastingStatus === 'uzur_haid' || todayMutabaah?.isHaid
+            ? ' · Uzur Haid'
+            : todayMutabaah?.fastingType === 'qadha'
+              ? ' · Qadha'
+              : todayMutabaah?.fastingType === 'sunnah' || todayMutabaah?.sunnahFasting
+                ? ' · Puasa Sunnah'
+                : ''
+      }`,
       icon: <ListChecks className="h-5 w-5" />,
       accent: 'bg-emerald-50 text-emerald-700',
     },

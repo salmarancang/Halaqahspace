@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { sendPasswordResetEmail } from 'firebase/auth';
 import {
   collection,
@@ -12,18 +12,23 @@ import {
 } from 'firebase/firestore';
 import {
   BarChart3,
+  Calendar,
   Check,
+  Clock,
   Copy,
   Download,
   ExternalLink,
+  FileCheck2,
   Gamepad2,
   LocateFixed,
   Mail,
   MapPin,
+  Search,
   ShieldCheck,
   UserPlus,
   Users,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   auth,
@@ -35,7 +40,11 @@ import {
 } from '../firebase';
 import {
   ActivityLog,
+  ATTENDANCE_CLAIM_WINDOW_MS,
+  ATTENDANCE_PRESENT_WINDOW_MS,
   AttendanceRecord,
+  AttendanceSession,
+  formatWibTime,
   GameScore,
   getTodayDateString,
   isSafeExternalUrl,
@@ -52,10 +61,12 @@ import { downloadTaskAttachment, formatBytesLabel } from '../utils/submissionFil
 export const AdminDashboardView: React.FC<{
   adminProfile: UserProfile;
   meeting: MeetingSettings;
-}> = ({ adminProfile, meeting }) => {
+  attendanceSessions: AttendanceSession[];
+}> = ({ adminProfile, meeting, attendanceSessions }) => {
   const [adminTab, setAdminTab] = useState<'monitoring' | 'meeting' | 'accounts' | 'studio'>(
     'monitoring'
   );
+  const syncedAlphaKeysRef = useRef<Set<string>>(new Set());
 
   // Admin full datasets (strictly protected by Firestore Rules)
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -84,11 +95,15 @@ export const AdminDashboardView: React.FC<{
   const [creatingAcc, setCreatingAcc] = useState(false);
   const [accMsg, setAccMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Task grading modal state
+  // Task grading & grouped list state
   const [gradingTask, setGradingTask] = useState<TaskSubmission | null>(null);
   const [gradeScore, setGradeScore] = useState(90);
   const [gradeStatus, setGradeStatus] = useState<SubmissionStatus>('reviewed');
   const [gradeFeedback, setGradeFeedback] = useState('');
+  const [taskSearch, setTaskSearch] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState<'all' | SubmissionStatus>('all');
+  const [downloadingTaskId, setDownloadingTaskId] = useState<string | null>(null);
+  const [taskDownloadErr, setTaskDownloadErr] = useState<string | null>(null);
 
   // Studio Tambah Game (Prompt Generator + JSON Publisher)
   const [topicInput, setTopicInput] = useState('Kuis Tajwid Hukum Nun Sukun');
@@ -145,6 +160,109 @@ export const AdminDashboardView: React.FC<{
 
   const mentees = useMemo(() => users.filter((u) => u.role === 'mentee'), [users]);
   const todayStr = getTodayDateString();
+  const todaySession = attendanceSessions.find((s) => s.sessionDate === todayStr) || null;
+  const claimRequests = useMemo(
+    () =>
+      allAttendance
+        .filter((a) => a.status === 'izin' || a.status === 'sakit')
+        .sort((a, b) => {
+          const score = (x: AttendanceRecord) =>
+            !x.approvalStatus || x.approvalStatus === 'pending' ? 0 : 1;
+          return score(a) - score(b);
+        }),
+    [allAttendance]
+  );
+
+  // Ensure mentees who missed >24h without attendance or approved claim are recorded as Alpha
+  useEffect(() => {
+    if (mentees.length === 0 || attendanceSessions.length === 0) return;
+    const nowMs = Date.now();
+
+    attendanceSessions.forEach((sess) => {
+      if (sess.mode === 'holiday' || !sess.waktuMulaiPresensi) return;
+      const startMs =
+        typeof sess.waktuMulaiPresensi.toMillis === 'function'
+          ? sess.waktuMulaiPresensi.toMillis()
+          : 0;
+      if (!startMs) return;
+      const deadline24hMs = startMs + ATTENDANCE_CLAIM_WINDOW_MS;
+      if (nowMs <= deadline24hMs) return;
+
+      mentees.forEach((m) => {
+        if (!m.isActive) return;
+        const mCreatedMs =
+          m.createdAt && typeof m.createdAt.toMillis === 'function' ? m.createdAt.toMillis() : 0;
+        if (mCreatedMs > deadline24hMs) return;
+
+        const key = `${m.uid}_${sess.sessionDate}`;
+        const existing = allAttendance.find(
+          (a) => a.uid === m.uid && a.sessionDate === sess.sessionDate
+        );
+
+        if (!existing && !syncedAlphaKeysRef.current.has(key)) {
+          syncedAlphaKeysRef.current.add(key);
+          const alphaId = `att_alpha_${m.uid}_${sess.sessionDate}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 128);
+          void setDoc(doc(db, 'attendance', alphaId), {
+            id: alphaId,
+            uid: m.uid,
+            userName: m.fullName,
+            sessionDate: sess.sessionDate,
+            mode: sess.mode === 'online' ? 'online' : 'offline',
+            status: 'alpha',
+            distanceMeters: 0,
+            latitude: 0,
+            longitude: 0,
+            photoDataUrl: '',
+            notes:
+              'Otomatis tercatat Alpha (melewati batas 24 jam tanpa kehadiran atau klaim yang disetujui).',
+            createdAt: serverTimestamp(),
+          }).catch(() => {
+            syncedAlphaKeysRef.current.delete(key);
+          });
+        } else if (
+          existing &&
+          (existing.status === 'izin' || existing.status === 'sakit') &&
+          existing.approvalStatus === 'rejected' &&
+          !syncedAlphaKeysRef.current.has(`rej_${key}`)
+        ) {
+          syncedAlphaKeysRef.current.add(`rej_${key}`);
+          void updateDoc(doc(db, 'attendance', existing.id), {
+            status: 'alpha',
+            notes: `${existing.notes ? `${existing.notes} · ` : ''}Otomatis Alpha (klaim ditolak & lewat 24 jam)`,
+          }).catch(() => {
+            syncedAlphaKeysRef.current.delete(`rej_${key}`);
+          });
+        }
+      });
+    });
+  }, [mentees, attendanceSessions, allAttendance]);
+
+  const handleReviewClaim = async (rec: AttendanceRecord, decision: 'approved' | 'rejected') => {
+    try {
+      const sess = attendanceSessions.find((s) => s.sessionDate === rec.sessionDate);
+      const sessStart =
+        sess?.waktuMulaiPresensi && typeof sess.waktuMulaiPresensi.toMillis === 'function'
+          ? sess.waktuMulaiPresensi.toMillis()
+          : 0;
+      const past24h = sessStart > 0 && Date.now() > sessStart + ATTENDANCE_CLAIM_WINDOW_MS;
+
+      if (decision === 'rejected' && past24h) {
+        await updateDoc(doc(db, 'attendance', rec.id), {
+          approvalStatus: 'rejected',
+          status: 'alpha',
+          notes: `${rec.notes ? `${rec.notes} · ` : ''}Klaim ditolak Admin & >24 jam (Alpha)`,
+        });
+      } else {
+        await updateDoc(doc(db, 'attendance', rec.id), {
+          approvalStatus: decision,
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `attendance/${rec.id}`);
+    }
+  };
 
   const captureAdminGPS = () => {
     setMeetingMsg(null);
@@ -297,6 +415,77 @@ export const AdminDashboardView: React.FC<{
       });
     }
   };
+
+  const formatTaskTimestamp = (ts: TaskSubmission['createdAt']): string => {
+    if (!ts || typeof ts.toDate !== 'function') return 'Baru saja';
+    return ts.toDate().toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const handleAdminDownloadTask = async (sub: TaskSubmission) => {
+    setDownloadingTaskId(sub.id);
+    setTaskDownloadErr(null);
+    try {
+      await downloadTaskAttachment(sub);
+    } catch (err) {
+      setTaskDownloadErr(
+        err instanceof Error ? err.message : `Gagal mengunduh file "${sub.fileName || sub.title}".`
+      );
+    } finally {
+      setDownloadingTaskId(null);
+    }
+  };
+
+  const groupedParticipantTasks = useMemo(() => {
+    const q = taskSearch.trim().toLowerCase();
+    const filtered = allSubmissions.filter((sub) => {
+      if (taskStatusFilter !== 'all' && sub.status !== taskStatusFilter) return false;
+      if (!q) return true;
+      return (
+        sub.userName.toLowerCase().includes(q) ||
+        sub.title.toLowerCase().includes(q) ||
+        (sub.description || '').toLowerCase().includes(q)
+      );
+    });
+
+    const userMap = new Map<string, UserProfile>();
+    for (const u of users) userMap.set(u.uid, u);
+
+    const groupsMap = new Map<
+      string,
+      {
+        uid: string;
+        fullName: string;
+        username: string;
+        tasks: TaskSubmission[];
+        pendingCount: number;
+      }
+    >();
+
+    for (const sub of filtered) {
+      const u = userMap.get(sub.uid);
+      const existingGroup = groupsMap.get(sub.uid);
+      if (existingGroup) {
+        existingGroup.tasks.push(sub);
+        if (sub.status === 'submitted') existingGroup.pendingCount += 1;
+      } else {
+        groupsMap.set(sub.uid, {
+          uid: sub.uid,
+          fullName: u?.fullName || sub.userName,
+          username: u?.username || '',
+          tasks: [sub],
+          pendingCount: sub.status === 'submitted' ? 1 : 0,
+        });
+      }
+    }
+
+    return Array.from(groupsMap.values());
+  }, [allSubmissions, users, taskSearch, taskStatusFilter]);
 
   const handleSaveTaskGrade = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -453,6 +642,50 @@ Buat minimal 5 stages (campuran case_study dan sequence).`;
       {/* TAB 1: MONITORING REAL-TIME */}
       {adminTab === 'monitoring' && (
         <div className="space-y-6">
+          {/* Status Sesi Presensi Hari Ini (3 Jam / 24 Jam) */}
+          <div className="rounded-2xl border border-[#FBCFE8] bg-[#FDF2F5]/80 p-4 text-xs">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5">
+                <Clock className="mt-0.5 h-4 w-4 shrink-0 text-[#DB2777]" />
+                {todaySession?.waktuMulaiPresensi ? (
+                  <div>
+                    <p className="font-bold text-[#1F2937]">
+                      Sesi Presensi Hari Ini ({todayStr}) Aktif
+                    </p>
+                    <p className="mt-0.5 text-[#6B7280]">
+                      Mulai ({todaySession.startedByName}):{' '}
+                      <strong className="text-[#BE185D]">
+                        {formatWibTime(todaySession.waktuMulaiPresensi.toMillis())}
+                      </strong>{' '}
+                      · Tutup Hadir 3 Jam:{' '}
+                      <strong>
+                        {formatWibTime(
+                          todaySession.waktuMulaiPresensi.toMillis() + ATTENDANCE_PRESENT_WINDOW_MS
+                        )}
+                      </strong>{' '}
+                      · Batas Izin/Sakit 24 Jam:{' '}
+                      <strong>
+                        {formatWibTime(
+                          todaySession.waktuMulaiPresensi.toMillis() + ATTENDANCE_CLAIM_WINDOW_MS
+                        )}
+                      </strong>
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <p className="font-bold text-[#1F2937]">
+                      Sesi Presensi Hari Ini Belum Dibuka
+                    </p>
+                    <p className="mt-0.5 text-[#6B7280]">
+                      Buka menu <strong>Presensi</strong> lalu kirim presensi hadir Admin untuk
+                      memulai hitung mundur 3 jam bagi seluruh peserta.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Summary KPI Strip */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-2xl border border-[#FBCFE8] bg-white p-5">
@@ -480,6 +713,66 @@ Buat minimal 5 stages (campuran case_study dan sequence).`;
               </p>
             </div>
           </div>
+
+          {/* Persetujuan Klaim Izin / Sakit */}
+          {claimRequests.length > 0 && (
+            <div className="rounded-3xl border border-[#FBCFE8] bg-white p-6">
+              <div className="flex items-center gap-2">
+                <FileCheck2 className="h-5 w-5 text-[#DB2777]" />
+                <h2 className="text-base font-bold text-[#1F2937]">
+                  Persetujuan Pengajuan Izin &amp; Sakit (Maks. 24 Jam)
+                </h2>
+              </div>
+              <div className="mt-4 divide-y divide-[#FCE7F3]">
+                {claimRequests.slice(0, 15).map((claim) => {
+                  const statusLabel =
+                    claim.approvalStatus === 'approved'
+                      ? 'Disetujui'
+                      : claim.approvalStatus === 'rejected'
+                        ? 'Ditolak'
+                        : 'Menunggu';
+                  return (
+                    <div
+                      key={claim.id}
+                      className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="space-y-0.5 text-xs">
+                        <p className="text-sm font-bold text-[#1F2937]">
+                          {claim.userName} ·{' '}
+                          <span className="text-[#DB2777] uppercase">{claim.status}</span>{' '}
+                          <span className="font-mono-tabular text-[#6B7280]">
+                            ({claim.sessionDate})
+                          </span>
+                        </p>
+                        <p className="text-[#4B5563]">{claim.notes}</p>
+                        <p className="font-semibold text-[#BE185D]">Status Klaim: {statusLabel}</p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleReviewClaim(claim, 'approved')}
+                          disabled={claim.approvalStatus === 'approved'}
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-xl bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          Setujui
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleReviewClaim(claim, 'rejected')}
+                          disabled={claim.approvalStatus === 'rejected'}
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          Tolak
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Attendance Percentage Chart per Participant */}
           <div className="rounded-3xl border border-[#FBCFE8] bg-white p-6">
@@ -547,7 +840,7 @@ Buat minimal 5 stages (campuran case_study dan sequence).`;
                       <img
                         src={att.photoDataUrl}
                         alt={`Selfie ${att.userName}`}
-                        className="h-40 w-full object-cover"
+                        className="aspect-[4/3] w-full object-cover object-center"
                       />
                     )}
                     <div className="p-4 text-xs space-y-1">
@@ -561,8 +854,28 @@ Buat minimal 5 stages (campuran case_study dan sequence).`;
                             })
                           : '--:--'}
                       </p>
-                      <p className="font-semibold text-[#BE185D]">
-                        {att.status === 'online' ? 'Hadir Online (GMeet)' : `Hadir (${att.distanceMeters} m)`}
+                      <p
+                        className={`font-semibold ${
+                          att.status === 'alpha' || att.approvalStatus === 'rejected'
+                            ? 'text-rose-700'
+                            : att.status === 'izin' || att.status === 'sakit'
+                              ? 'text-amber-700'
+                              : 'text-[#BE185D]'
+                        }`}
+                      >
+                        {att.status === 'online'
+                          ? 'Hadir Online (GMeet)'
+                          : att.status === 'hadir'
+                            ? `Hadir (${att.distanceMeters} m)`
+                            : att.status === 'izin' || att.status === 'sakit'
+                              ? `${att.status.toUpperCase()} (${
+                                  att.approvalStatus === 'approved'
+                                    ? 'Disetujui'
+                                    : att.approvalStatus === 'rejected'
+                                      ? 'Ditolak'
+                                      : 'Menunggu'
+                                })`
+                              : 'ALPHA'}
                       </p>
                     </div>
                   </div>
@@ -571,66 +884,188 @@ Buat minimal 5 stages (campuran case_study dan sequence).`;
             )}
           </div>
 
-          {/* Tugas Masuk & Penilaian */}
-          <div className="rounded-3xl border border-[#FBCFE8] bg-white p-6">
-            <h2 className="text-base font-bold text-[#1F2937]">
-              Daftar Tugas Peserta (Unduh &amp; Beri Nilai)
-            </h2>
-            {allSubmissions.length === 0 ? (
-              <p className="mt-4 text-sm text-[#6B7280]">Belum ada file tugas terkumpul.</p>
+          {/* Tugas Masuk & Penilaian (Dikelompokkan per Peserta) */}
+          <div className="rounded-3xl border border-[#FBCFE8] bg-white p-6 space-y-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-base font-bold text-[#1F2937]">
+                  Daftar Tugas Peserta (Dikelompokkan per Peserta)
+                </h2>
+                <p className="text-xs text-[#6B7280]">
+                  {allSubmissions.length} total tugas dari{' '}
+                  {new Set(allSubmissions.map((s) => s.uid)).size} peserta · unduh atau buka tautan
+                  masing-masing tugas secara terpisah.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6B7280]" />
+                  <input
+                    type="text"
+                    value={taskSearch}
+                    onChange={(e) => setTaskSearch(e.target.value)}
+                    placeholder="Cari nama atau judul tugas..."
+                    className="h-9 w-52 rounded-xl border border-[#FBCFE8] bg-[#FDF2F5]/50 pl-8 pr-3 text-xs outline-none focus:border-[#DB2777]"
+                  />
+                </div>
+                <select
+                  value={taskStatusFilter}
+                  onChange={(e) => setTaskStatusFilter(e.target.value as 'all' | SubmissionStatus)}
+                  className="h-9 rounded-xl border border-[#FBCFE8] bg-[#FDF2F5]/50 px-3 text-xs font-semibold text-[#1F2937] outline-none focus:border-[#DB2777]"
+                >
+                  <option value="all">Semua Status ({allSubmissions.length})</option>
+                  <option value="submitted">
+                    Menunggu Review ({allSubmissions.filter((s) => s.status === 'submitted').length})
+                  </option>
+                  <option value="reviewed">
+                    Sudah Dinilai ({allSubmissions.filter((s) => s.status === 'reviewed').length})
+                  </option>
+                  <option value="revision">
+                    Perlu Revisi ({allSubmissions.filter((s) => s.status === 'revision').length})
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            {taskDownloadErr && (
+              <p className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-800">
+                {taskDownloadErr}
+              </p>
+            )}
+
+            {groupedParticipantTasks.length === 0 ? (
+              <p className="rounded-2xl bg-[#FDF2F5] p-6 text-center text-sm text-[#6B7280]">
+                {allSubmissions.length === 0
+                  ? 'Belum ada file atau link tugas terkumpul.'
+                  : 'Tidak ada tugas yang cocok dengan filter pencarian.'}
+              </p>
             ) : (
-              <div className="mt-4 divide-y divide-[#FCE7F3]">
-                {allSubmissions.map((sub) => (
+              <div className="space-y-4">
+                {groupedParticipantTasks.map((group) => (
                   <div
-                    key={sub.id}
-                    className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between"
+                    key={group.uid}
+                    className="rounded-2xl border border-[#FBCFE8] bg-[#FDF2F5]/45 p-4 sm:p-5 space-y-3"
                   >
-                    <div>
-                      <p className="text-sm font-bold text-[#1F2937]">
-                        {sub.title} · <span className="text-[#DB2777]">{sub.userName}</span>
-                      </p>
-                      <p className="text-xs text-[#6B7280]">
-                        {sub.fileName
-                          ? `File: ${sub.fileName} (${formatBytesLabel(sub.fileSize)})`
-                          : 'Link Eksternal'}{' '}
-                        · Status: {sub.status} · Nilai:{' '}
-                        <strong className="font-mono-tabular">{sub.score}/100</strong>
-                      </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#FCE7F3] pb-3">
+                      <div>
+                        <p className="text-sm font-bold text-[#1F2937]">
+                          {group.fullName}{' '}
+                          {group.username && (
+                            <span className="font-mono-tabular text-xs font-normal text-[#6B7280]">
+                              (@{group.username})
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-[#6B7280]">
+                          Terakhir kirim: {formatTaskTimestamp(group.tasks[0]?.createdAt)} WIB
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="rounded-lg border border-[#FBCFE8] bg-white px-2.5 py-1 font-semibold text-[#BE185D] tabular-nums">
+                          {group.tasks.length} Tugas
+                        </span>
+                        {group.pendingCount > 0 && (
+                          <span className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 font-semibold text-amber-800 tabular-nums">
+                            {group.pendingCount} Menunggu Nilai
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      {sub.taskLink && isSafeExternalUrl(sub.taskLink) && (
-                        <a
-                          href={sub.taskLink}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#FBCFE8] bg-white px-3.5 text-xs font-semibold text-[#DB2777] hover:bg-[#FDF2F5]"
+
+                    <div className="space-y-2.5">
+                      {group.tasks.map((sub, idx) => (
+                        <div
+                          key={sub.id}
+                          className="flex flex-col gap-3 rounded-xl border border-[#FCE7F3] bg-white p-3.5 sm:flex-row sm:items-start sm:justify-between"
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          Buka Link
-                        </a>
-                      )}
-                      {sub.fileName && (
-                        <button
-                          type="button"
-                          onClick={() => void downloadTaskAttachment(sub)}
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#FBCFE8] bg-[#FDF2F5] px-3.5 text-xs font-semibold text-[#BE185D] hover:bg-[#FCE7F3] cursor-pointer"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          Unduh File
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setGradingTask(sub);
-                          setGradeScore(sub.score || 90);
-                          setGradeStatus(sub.status);
-                          setGradeFeedback(sub.adminFeedback || '');
-                        }}
-                        className="min-h-[38px] rounded-xl bg-[#DB2777] px-4 text-xs font-semibold text-white hover:bg-[#BE185D] cursor-pointer"
-                      >
-                        Nilai Tugas
-                      </button>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-md bg-[#FCE7F3] px-2 py-0.5 font-mono-tabular text-[10px] font-bold text-[#BE185D]">
+                                #{group.tasks.length - idx}
+                              </span>
+                              <p className="text-sm font-bold text-[#1F2937]">{sub.title}</p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#6B7280]">
+                              <span className="inline-flex items-center gap-1 font-mono-tabular">
+                                <Calendar className="h-3.5 w-3.5 text-[#DB2777]" />
+                                {formatTaskTimestamp(sub.createdAt)} WIB
+                              </span>
+                              <span>·</span>
+                              <span>
+                                {sub.fileName
+                                  ? `File: ${sub.fileName} (${formatBytesLabel(sub.fileSize)})`
+                                  : 'Link Eksternal'}
+                              </span>
+                              <span>·</span>
+                              <span
+                                className={`font-semibold ${
+                                  sub.status === 'reviewed'
+                                    ? 'text-emerald-700'
+                                    : sub.status === 'revision'
+                                      ? 'text-amber-700'
+                                      : 'text-[#BE185D]'
+                                }`}
+                              >
+                                {sub.status === 'reviewed'
+                                  ? `Dinilai (${sub.score}/100)`
+                                  : sub.status === 'revision'
+                                    ? 'Perlu Revisi'
+                                    : 'Menunggu Review'}
+                              </span>
+                            </div>
+
+                            {sub.description && (
+                              <p className="text-xs leading-relaxed text-[#4B5563]">
+                                {sub.description}
+                              </p>
+                            )}
+                            {sub.adminFeedback && (
+                              <p className="text-[11px] text-[#BE185D]">
+                                Catatan Admin: {sub.adminFeedback}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 flex-wrap gap-2">
+                            {sub.taskLink && isSafeExternalUrl(sub.taskLink) && (
+                              <a
+                                href={sub.taskLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#FBCFE8] bg-white px-3 text-xs font-semibold text-[#DB2777] hover:bg-[#FDF2F5]"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                                Buka Link
+                              </a>
+                            )}
+                            {sub.fileName && (
+                              <button
+                                type="button"
+                                disabled={downloadingTaskId === sub.id}
+                                onClick={() => void handleAdminDownloadTask(sub)}
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#FBCFE8] bg-[#FDF2F5] px-3 text-xs font-semibold text-[#BE185D] hover:bg-[#FCE7F3] disabled:opacity-50 cursor-pointer"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                {downloadingTaskId === sub.id ? 'Menyiapkan...' : 'Unduh'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setGradingTask(sub);
+                                setGradeScore(sub.score || 90);
+                                setGradeStatus(sub.status);
+                                setGradeFeedback(sub.adminFeedback || '');
+                              }}
+                              className="min-h-[36px] rounded-xl bg-[#DB2777] px-3.5 text-xs font-semibold text-white hover:bg-[#BE185D] cursor-pointer"
+                            >
+                              Nilai Tugas
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 ))}
